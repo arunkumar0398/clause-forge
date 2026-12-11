@@ -46,6 +46,20 @@ node scripts/fetch-cuad.mjs 10
 Both folders are in `.gitignore`, because the files are large. Run the script
 again on a new clone to get them back.
 
+## Run the real model (eval only)
+
+The tests never call a model. To run the real one on a few contracts:
+
+```
+GEMINI_API_KEY=... npm run eval -- data/raw 3
+```
+
+`scripts/eval-gemini.ts` is the only caller of Gemini. It reads the key from
+`GEMINI_API_KEY` and takes the folder and the contract count from the command
+line. `GEMINI_MODEL` sets the model; the default is `gemini-2.5-flash`. The
+script prints one record per contract and keeps going when one document fails.
+It needs the CUAD PDFs from `npm run fetch:data`.
+
 ## Test fixtures
 
 The five PDFs in `data/fixtures` are in the repo:

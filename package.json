@@ -11,10 +11,12 @@
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
     "fetch:data": "node scripts/fetch-cuad.mjs",
-    "fixtures": "node scripts/make-fixtures.mjs"
+    "fixtures": "node scripts/make-fixtures.mjs",
+    "eval": "tsx scripts/eval-gemini.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
+    "tsx": "^4.23.15",
     "typescript": "^5.7.2",
     "vitest": "^2.1.8"
   },
