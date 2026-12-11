@@ -1,0 +1,27 @@
+{
+  "name": "clause-forge",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "fetch:data": "node scripts/fetch-cuad.mjs",
+    "fixtures": "node scripts/make-fixtures.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  },
+  "dependencies": {
+    "mupdf": "^1.28.6",
+    "pdf-lib": "^1.17.1",
+    "tesseract.js": "^7.0.0",
+    "unpdf": "^3.0.0"
+  }
+}
