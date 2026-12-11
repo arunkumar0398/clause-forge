@@ -73,6 +73,10 @@ folder is created when missing. Each contract gives one file named after the
 PDF, for example `clean.json`. A document that fails is printed and skipped, so
 the other documents still get records, and the command exits with an error.
 
+The run also writes `run-report.json` in the same folder. It holds the document
+count, the record count, and every failure with its error name and message. The
+score command skips that file.
+
 The output folder `out/` is in `.gitignore`.
 
 ## Score the records against CUAD

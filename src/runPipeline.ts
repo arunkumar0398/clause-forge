@@ -32,6 +32,19 @@ export interface PipelineResult {
   failures: DocumentFailure[];
 }
 
+/** Name of the report file that sits next to the records. */
+export const REPORT_FILE = 'run-report.json';
+
+export interface RunReport {
+  inputDir: string;
+  outputDir: string;
+  /** PDFs found in the input folder. */
+  documents: number;
+  records: number;
+  failed: number;
+  failures: DocumentFailure[];
+}
+
 /** The source file name without its extension, e.g. "clean.pdf" -> "clean". */
 export function documentIdFromName(name: string): string {
   return name.replace(/\.pdf$/i, '');
@@ -78,6 +91,16 @@ export async function runPipeline(options: PipelineOptions): Promise<PipelineRes
       });
     }
   }
+
+  const report: RunReport = {
+    inputDir: options.inputDir,
+    outputDir: options.outputDir,
+    documents: names.length,
+    records: records.length,
+    failed: failures.length,
+    failures,
+  };
+  await writeFile(join(options.outputDir, REPORT_FILE), `${JSON.stringify(report, null, 2)}\n`);
 
   return { records, failures };
 }

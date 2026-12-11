@@ -32,7 +32,7 @@ describe('runPipeline', () => {
 
     expect(result.failures).toEqual([]);
     expect(result.records.map((record) => record.documentId)).toEqual(['clean', 'two-column']);
-    expect(await readdir(outputDir)).toEqual(['clean.json', 'two-column.json']);
+    expect(await readdir(outputDir)).toEqual(['clean.json', 'run-report.json', 'two-column.json']);
 
     const saved = JSON.parse(await readFile(join(outputDir, 'clean.json'), 'utf8'));
     expect(saved).toEqual({
@@ -56,7 +56,7 @@ describe('runPipeline', () => {
 
     expect(result.records).toHaveLength(1);
     expect(result.failures).toEqual([]);
-    expect(await readdir(outputDir)).toEqual(['clean.json']);
+    expect(await readdir(outputDir)).toEqual(['clean.json', 'run-report.json']);
   });
 
   it('records a bad model answer and keeps going with the other documents', async () => {
@@ -72,7 +72,7 @@ describe('runPipeline', () => {
     expect(result.records.map((record) => record.documentId)).toEqual(['two-column']);
     expect(result.failures).toHaveLength(1);
     expect(result.failures[0]).toMatchObject({ documentId: 'clean', error: 'BadModelOutput' });
-    expect(await readdir(outputDir)).toEqual(['two-column.json']);
+    expect(await readdir(outputDir)).toEqual(['run-report.json', 'two-column.json']);
   });
 
   it('records a corrupt file instead of throwing', async () => {
@@ -112,6 +112,49 @@ describe('runPipeline', () => {
     });
 
     expect(result.failures).toEqual([]);
-    expect(await readdir(outputDir)).toEqual(['clean.json']);
+    expect(await readdir(outputDir)).toEqual(['clean.json', 'run-report.json']);
+  });
+});
+
+describe('the run report', () => {
+  it('lists every failure with its reason', async () => {
+    const inputDir = await makeInput(['clean.pdf', 'two-column.pdf']);
+    const outputDir = await makeOutput();
+    const extractor = new FakeExtractor({
+      clean: ['not json', 'still not json'],
+      'two-column': ['{"term": "two years"}'],
+    });
+
+    await runPipeline({ inputDir, outputDir, extractor });
+
+    const report = JSON.parse(await readFile(join(outputDir, 'run-report.json'), 'utf8'));
+    expect(report.documents).toBe(2);
+    expect(report.records).toBe(1);
+    expect(report.failed).toBe(1);
+    expect(report.failures).toEqual([
+      {
+        documentId: 'clean',
+        sourcePath: join(inputDir, 'clean.pdf'),
+        error: 'BadModelOutput',
+        message: expect.any(String),
+      },
+    ]);
+  });
+
+  it('says nothing failed on a clean run', async () => {
+    const inputDir = await makeInput(['clean.pdf']);
+    const outputDir = await makeOutput();
+
+    await runPipeline({
+      inputDir,
+      outputDir,
+      extractor: new FakeExtractor({ clean: ['{"term": "two years"}'] }),
+    });
+
+    const report = JSON.parse(await readFile(join(outputDir, 'run-report.json'), 'utf8'));
+    expect(report.documents).toBe(1);
+    expect(report.records).toBe(1);
+    expect(report.failed).toBe(0);
+    expect(report.failures).toEqual([]);
   });
 });

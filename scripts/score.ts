@@ -10,13 +10,17 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadLabels } from '../src/loadLabels';
 import { formatRunScore, scoreRun } from '../src/scoreRun';
+import { REPORT_FILE } from '../src/runPipeline';
 import type { DocumentRecord } from '../src/types';
 
 const recordsDir = process.argv[2] ?? 'out/records';
 const labelsPath = process.argv[3] ?? 'data/labels/CUAD_v1.json';
 
 const names = await readdir(recordsDir).catch(() => [] as string[]);
-const recordFiles = names.filter((name) => name.endsWith('.json')).sort();
+// The run report sits in the same folder but is not a record.
+const recordFiles = names
+  .filter((name) => name.endsWith('.json') && name !== REPORT_FILE)
+  .sort();
 
 const records: DocumentRecord[] = [];
 for (const name of recordFiles) {
