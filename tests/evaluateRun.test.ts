@@ -15,6 +15,7 @@ import {
   writeScoreReport,
 } from '../src/evaluateRun';
 import type { RunReport } from '../src/runPipeline';
+import { writeRunReportFor } from './runReportFixture';
 
 const sampleLabels = fileURLToPath(new URL('./fixtures/cuad-sample.json', import.meta.url));
 const documentId = 'Acme_Northwind_MSA_2021';
@@ -27,68 +28,9 @@ function labelsHash(text: string): string {
 
 async function writeRunReport(
   dir: string,
-  options: {
-    manifest: string[];
-    failed?: string[];
-    rejected?: string[];
-    runInfo?: Record<string, unknown>;
-  },
+  options: { manifest: string[]; failed?: string[]; rejected?: string[]; runInfo?: Record<string, unknown> },
 ): Promise<RunReport> {
-  const failed = options.failed ?? [];
-  const rejected = options.rejected ?? [];
-  const statuses = options.manifest.map((id) => {
-    if (rejected.includes(id)) {
-      return { documentId: id, status: 'rejected' as const, reason: 'duplicate-id' };
-    }
-    if (failed.includes(id)) return { documentId: id, status: 'failed' as const };
-    return { documentId: id, status: 'successful' as const };
-  });
-
-  const outputs = [];
-  for (const status of statuses) {
-    if (status.status !== 'successful') continue;
-    const text = await readFile(join(dir, `${status.documentId}.json`), 'utf8');
-    outputs.push({
-      documentId: status.documentId,
-      file: `${status.documentId}.json`,
-      bytes: Buffer.byteLength(text),
-      sha256: sha256(text),
-    });
-  }
-
-  const report: RunReport = {
-    schemaVersion: 2,
-    runId: sha256(`run:${[...options.manifest].sort().join('|')}`),
-    startedAt: '2026-12-11T11:00:00.000Z',
-    finishedAt: '2026-12-11T11:05:00.000Z',
-    inputMode: 'directory',
-    manifestSha256: sha256([...options.manifest].sort().join('\n')),
-    inputDir: 'data/raw',
-    outputDir: 'out/records',
-    manifest: options.manifest,
-    statuses,
-    preflight: [],
-    documents: options.manifest.length,
-    records: outputs.length,
-    failed: failed.length,
-    rejected: rejected.length,
-    failures: failed.map((id) => ({
-      documentId: id,
-      sourcePath: `data/raw/${id}.pdf`,
-      error: 'Timeout',
-      message: 'the model did not answer in time',
-    })),
-    outputs,
-    runInfo: (options.runInfo as RunReport['runInfo']) ?? {
-      provider: 'fake',
-      model: 'fake-model',
-      promptHash: 'abc123',
-      parameters: { temperature: 0 },
-    },
-    promptIds: { [`doc-${sha256(options.manifest[0] ?? 'x').slice(0, 12)}`]: options.manifest[0] ?? 'x' },
-  };
-  await writeFile(join(dir, 'run-report.json'), JSON.stringify(report, null, 2));
-  return report;
+  return writeRunReportFor(dir, options);
 }
 
 async function setup(options: {
@@ -173,7 +115,7 @@ describe('evaluateRun', () => {
     expect(parties).toMatchObject({ tp: 1, fp: 0, fn: 1 });
     expect(run.fields.find((field) => field.field === 'governing_law')!.tp).toBe(1);
 
-    expect(report.schemaVersion).toBe(2);
+    expect(report.schemaVersion).toBe(3);
     expect(report.generatedAt).toBe('2026-12-11T12:00:00.000Z');
     expect(report.repository).toBe('fb68424');
     expect(report.metric.status).toBe('exploratory');
@@ -249,6 +191,39 @@ describe('evaluateRun', () => {
     expect(run.endToEnd.fields.at(-1)).toMatchObject({ tp: 0, fn: 3 });
     expect(report.coverage.authoritative).toBe(true);
     expect(report.coverage.inputDocuments).toBe(1);
+  });
+
+  it('counts the gold spans of a rejected input as false negatives', async () => {
+    const { recordsDir, labelsPath } = await setup({
+      records: {},
+      report: { manifest: [documentId], rejected: [documentId] },
+    });
+
+    const { run, report } = await evaluateRun({ recordsDir, labelsPath });
+
+    expect(run.coverage.statusCounts.rejected).toBe(1);
+    expect(run.coverage.processed).toBe(0);
+    expect(run.fields).toEqual([]);
+    expect(run.endToEnd.fields.at(-1)).toMatchObject({ tp: 0, fp: 0, fn: 3 });
+    expect(report.coverage.authoritative).toBe(true);
+  });
+
+  it('keeps coverage but marks metrics unavailable when the labels are missing', async () => {
+    const { recordsDir } = await setup({
+      records: {},
+      report: { manifest: [documentId], failed: [documentId] },
+    });
+    const missingLabels = join(recordsDir, 'missing-labels.json');
+
+    const { run, report } = await evaluateRun({ recordsDir, labelsPath: missingLabels });
+
+    expect(report.coverage.authoritative).toBe(true);
+    expect(report.coverage.statusCounts.failed).toBe(1);
+    expect(report.coverage.goldKnown).toBe(false);
+    expect(report.metrics).toMatchObject({ available: false, goldAnnotations: 'missing' });
+    expect(report.fields).toEqual([]);
+    expect(report.endToEnd.fields).toEqual([]);
+    expect(run.coverage.goldKnown).toBe(false);
   });
 
   it('reports a missing record for a successful manifest entry', async () => {
@@ -375,10 +350,10 @@ describe('run report validation', () => {
     expect(validateRunReport(raw)).toEqual([]);
 
     const broken = { ...raw, manifest: [documentId, 'other'], documents: 2 };
-    expect(validateRunReport(broken).join('\n')).toMatch(/statuses and manifest/);
+    expect(validateRunReport(broken).join('\n')).toMatch(/status for .* is missing or repeated/);
 
     const noRunId = { ...raw, runId: '' };
-    expect(validateRunReport(noRunId)).toContain('run report has no runId');
+    expect(validateRunReport(noRunId)).toContain('run report has no valid runId');
   });
 
   it('rejects a report whose outputs do not match its successes', async () => {
@@ -403,7 +378,7 @@ describe('report files', () => {
     const path = await writeScoreReport(recordsDir, report);
 
     expect(await recordFileNames(recordsDir)).toEqual([`${documentId}.json`]);
-    expect(JSON.parse(await readFile(path, 'utf8')).schemaVersion).toBe(2);
+    expect(JSON.parse(await readFile(path, 'utf8')).schemaVersion).toBe(3);
     expect(await readRecords(recordsDir)).toHaveLength(1);
     expect(path.endsWith(SCORE_REPORT_FILE)).toBe(true);
     expect(LOCAL_SCORE_REPORT_FILE).toBe('score-report.local.json');

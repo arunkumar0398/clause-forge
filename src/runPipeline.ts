@@ -5,7 +5,7 @@ import type { Extractor } from './extractor';
 import { opaqueDocumentId } from './ids';
 import { pdfToPages } from './pdfToPages';
 import type { OcrFunction } from './pdfToPages';
-import { sha256 } from './provenance';
+import { readAndHash, sha256 } from './provenance';
 import type { DocumentRecord } from './types';
 
 export interface PipelineOptions {
@@ -25,7 +25,12 @@ export interface PipelineOptions {
    * run takes every PDF in inputDir (directory mode).
    */
   inputs?: string[];
-  /** Logical path of the manifest that named the inputs. Safe to share. */
+  /**
+   * The dataset manifest that selected the inputs, with the SHA-256 of its exact
+   * bytes. Its presence is what makes the run manifest mode.
+   */
+  manifest?: RunManifestBinding;
+  /** Local path of the manifest. Local-only provenance; never in a shareable report. */
   manifestSource?: string;
   /** Fixed clock for tests. */
   now?: () => Date;
@@ -83,20 +88,81 @@ export interface PipelineResult {
 
 /** Name of the report file that sits next to the records. */
 export const REPORT_FILE = 'run-report.json';
-export const REPORT_SCHEMA_VERSION = 2;
+export const REPORT_SCHEMA_VERSION = 3;
+
+/**
+ * What a digest comparison against one input actually establishes. The three
+ * values are mutually exclusive.
+ *
+ * - verified-against-upstream-digest: the bytes matched a digest from the
+ *   dataset host, so the file is the object the host published at that revision.
+ * - matched-recorded-metadata: the bytes matched only the downloader's own
+ *   record (size and SHA-256). This proves the file is the same local bytes as
+ *   before, not that the host still serves them.
+ * - not-compared: no digest was available or no comparison was made. Nothing
+ *   about the file's identity is established beyond its bytes at run time.
+ */
+export type DigestCheckStatus =
+  | 'verified-against-upstream-digest'
+  | 'matched-recorded-metadata'
+  | 'not-compared';
+
+/**
+ * One input the run was asked to process, with the facts that identify it.
+ * `file` is a local file name: keep it in local-only provenance.
+ */
+export interface RunInputIdentity {
+  documentId: string;
+  /** Logical path inside the dataset, when the input came from a manifest. */
+  datasetPath?: string;
+  /** Local file name in the input folder. Local-only provenance. */
+  file?: string;
+  bytes?: number;
+  /** SHA-256 of the local bytes at run time. */
+  sha256?: string;
+  digestCheck: DigestCheckStatus;
+}
+
+/** One selected manifest document. Local file name; never in a shareable report. */
+export interface RunManifestDocument {
+  datasetPath: string;
+  file: string;
+  bytes: number;
+  sha256: string;
+  digestCheck: DigestCheckStatus;
+}
+
+/** What the run report keeps about the exact manifest bytes it used. */
+export interface RunManifestBinding {
+  /** SHA-256 over the exact manifest bytes. */
+  sha256: string;
+  source: string;
+  revision: string;
+  labelsSha256?: string;
+  documents: RunManifestDocument[];
+}
 
 export interface RunReport {
   schemaVersion: number;
-  /** Identifies this run and its input set. */
+  /** Identifies this run and its input set. See computeRunId(). */
   runId: string;
   startedAt: string;
   finishedAt: string;
   /** How the input set was chosen. */
   inputMode: 'directory' | 'manifest';
-  /** Logical manifest path when inputMode is 'manifest'. */
+  /** Local manifest path when inputMode is 'manifest'. Local only. */
   manifestSource?: string;
-  /** The hash of the sorted manifest; ties the report to one input set. */
+  /**
+   * SHA-256 over the exact manifest bytes in manifest mode; empty string in
+   * directory mode. This is a byte hash, not a hash of the id list.
+   */
   manifestSha256: string;
+  /** Dataset source and revision recorded from the manifest. */
+  dataset?: { source: string; revision: string; labelsSha256?: string };
+  /** SHA-256 of the documented input identity list, for both modes. */
+  inputSetSha256: string;
+  /** One identity per manifest id, sorted by documentId. */
+  inputs: RunInputIdentity[];
   /** Local working paths. Never copied into a shareable report. */
   inputDir: string;
   outputDir: string;
@@ -115,6 +181,62 @@ export interface RunReport {
   runInfo?: RunInfo;
   /** Opaque prompt id -> document id. Local only, never sent to a model. */
   promptIds?: Record<string, string>;
+}
+
+/** The stable input facts a run id is built from. No time, no outcome. */
+export interface RunIdFacts {
+  schemaVersion: number;
+  inputMode: 'directory' | 'manifest';
+  manifestSha256: string;
+  source?: string;
+  revision?: string;
+  inputs: Array<{
+    documentId: string;
+    datasetPath?: string;
+    bytes?: number;
+    sha256?: string;
+  }>;
+}
+
+function canonicalInputs(inputs: RunIdFacts['inputs']): string[] {
+  return [...inputs]
+    .map((input) =>
+      [
+        input.documentId,
+        input.datasetPath ?? '',
+        input.bytes === undefined ? '' : String(input.bytes),
+        input.sha256 ?? '',
+      ].join('\t'),
+    )
+    .sort();
+}
+
+/**
+ * Deterministic run id: SHA-256 over the report schema, the input mode, the
+ * exact manifest-byte hash (empty in directory mode), the dataset source and
+ * revision, and the sorted input identities (document id, logical dataset path,
+ * byte count, local SHA-256). It never uses a clock, a status, a failure or a
+ * score, so scoring cannot change it.
+ */
+export function computeRunId(facts: RunIdFacts): string {
+  return sha256(
+    Buffer.from(
+      JSON.stringify({
+        v: facts.schemaVersion,
+        inputMode: facts.inputMode,
+        manifestSha256: facts.manifestSha256,
+        source: facts.source ?? null,
+        revision: facts.revision ?? null,
+        inputs: canonicalInputs(facts.inputs),
+      }),
+      'utf8',
+    ),
+  );
+}
+
+/** SHA-256 over the same sorted input identity lines, without run-level facts. */
+export function computeInputSetSha256(inputs: RunIdFacts['inputs']): string {
+  return sha256(Buffer.from(canonicalInputs(inputs).join('\n'), 'utf8'));
 }
 
 /** The source file name without its extension, e.g. "clean.pdf" -> "clean". */
@@ -179,7 +301,7 @@ export async function runPipeline(options: PipelineOptions): Promise<PipelineRes
     .filter((name) => name.toLowerCase().endsWith('.pdf'))
     .sort();
 
-  const manifestMode = options.inputs !== undefined;
+  const manifestMode = options.inputs !== undefined || options.manifest !== undefined;
   const requested = options.inputs ?? found;
   const present = new Set(found);
 
@@ -216,11 +338,47 @@ export async function runPipeline(options: PipelineOptions): Promise<PipelineRes
   const promptIds: Record<string, string> = {};
   for (const documentId of manifest) promptIds[opaqueDocumentId(documentId)] = documentId;
 
+  // Identity per manifest id. Manifest mode takes the hash the selection
+  // checked; directory mode hashes the local bytes under a documented scheme
+  // (file name, byte count, SHA-256) and never claims an upstream digest.
+  const boundById = new Map(
+    (options.manifest?.documents ?? []).map((doc) => [documentIdFromName(doc.file), doc] as const),
+  );
+  const inputs: RunInputIdentity[] = [];
+  for (const documentId of manifest) {
+    const bound = boundById.get(documentId);
+    if (bound) {
+      inputs.push({
+        documentId,
+        datasetPath: bound.datasetPath,
+        file: bound.file,
+        bytes: bound.bytes,
+        sha256: bound.sha256,
+        digestCheck: bound.digestCheck,
+      });
+      continue;
+    }
+    const names = planned.filter((input) => input.documentId === documentId);
+    const name = names.length === 1 ? names[0]!.name : undefined;
+    const local = name
+      ? await readAndHash(join(options.inputDir, name)).catch(() => undefined)
+      : undefined;
+    inputs.push({
+      documentId,
+      ...(name ? { file: name } : {}),
+      ...(local ? { bytes: local.bytes.length, sha256: local.sha256 } : {}),
+      digestCheck: 'not-compared',
+    });
+  }
+
   const records: DocumentRecord[] = [];
   const failures: DocumentFailure[] = [];
   const outputs: RunOutput[] = [];
   const statusById = new Map<string, ManifestStatus>();
-  const manifestSha256 = sha256(Buffer.from(manifest.join('\n'), 'utf8'));
+  const manifestSha256 = options.manifest?.sha256 ?? '';
+  const inputSetSha256 = computeInputSetSha256(inputs);
+  const source = options.manifest?.source;
+  const revision = options.manifest?.revision;
 
   for (const input of planned) {
     const { name, documentId } = input;
@@ -267,9 +425,14 @@ export async function runPipeline(options: PipelineOptions): Promise<PipelineRes
     statusById.set(documentId, { documentId, status: 'rejected', reason });
   }
 
-  const runId = sha256(
-    Buffer.from(JSON.stringify({ v: REPORT_SCHEMA_VERSION, manifest, startedAt }), 'utf8'),
-  );
+  const runId = computeRunId({
+    schemaVersion: REPORT_SCHEMA_VERSION,
+    inputMode: manifestMode ? 'manifest' : 'directory',
+    manifestSha256,
+    source,
+    revision,
+    inputs,
+  });
   const statuses = manifest.map(
     (documentId) =>
       statusById.get(documentId) ?? { documentId, status: 'rejected' as const, reason: 'no-status' },
@@ -284,6 +447,16 @@ export async function runPipeline(options: PipelineOptions): Promise<PipelineRes
     inputMode: manifestMode ? 'manifest' : 'directory',
     manifestSource: options.manifestSource,
     manifestSha256,
+    dataset:
+      options.manifest === undefined
+        ? undefined
+        : {
+            source: options.manifest.source,
+            revision: options.manifest.revision,
+            labelsSha256: options.manifest.labelsSha256,
+          },
+    inputSetSha256,
+    inputs,
     inputDir: options.inputDir,
     outputDir: options.outputDir,
     manifest,

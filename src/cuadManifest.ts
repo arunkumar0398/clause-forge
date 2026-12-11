@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
-import { readAndHash } from './provenance';
+import { readAndHash, sha256 } from './provenance';
 import type { DatasetInfo } from './provenance';
+import type { DigestCheckStatus } from './runPipeline';
 
 /**
  * The list of CUAD files a download selected. A run may take inputs from this
@@ -75,6 +76,45 @@ export async function readDatasetManifest(path: string): Promise<DatasetManifest
   }
 }
 
+/**
+ * Read a manifest file once. The same bytes are hashed and parsed, so the hash
+ * in the run report names the exact bytes that selected the inputs.
+ */
+export async function readDatasetManifestBytes(
+  path: string,
+): Promise<{ manifest: DatasetManifest; sha256: string } | undefined> {
+  let read: { bytes: Buffer; sha256: string };
+  try {
+    read = await readAndHash(path);
+  } catch {
+    return undefined;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(read.bytes.toString('utf8'));
+  } catch {
+    return undefined;
+  }
+  const manifest = parseDatasetManifest(raw);
+  return manifest ? { manifest, sha256: read.sha256 } : undefined;
+}
+
+/** SHA-256 over the exact bytes of a manifest file. */
+export function manifestBytesSha256(bytes: Uint8Array): string {
+  return sha256(bytes);
+}
+
+/**
+ * The check one input got. An upstream digest is the only thing that ties the
+ * bytes to what the dataset host published; the dataset card is the
+ * downloader's own record and says only that the bytes did not change locally.
+ */
+function digestCheckFor(file: { upstream?: { verified: boolean } } | undefined): DigestCheckStatus {
+  if (file?.upstream?.verified) return 'verified-against-upstream-digest';
+  if (file) return 'matched-recorded-metadata';
+  return 'not-compared';
+}
+
 /** One selected document with the hashes that were actually checked. */
 export interface SelectedInput {
   file: string;
@@ -83,6 +123,7 @@ export interface SelectedInput {
   sha256: string;
   /** Verified against dataset metadata, or only compared with the manifest. */
   check: 'verified-against-dataset-metadata' | 'manifest-only';
+  digestCheck: DigestCheckStatus;
 }
 
 export interface SelectResult {
@@ -95,10 +136,13 @@ export interface SelectResult {
   source?: string;
   revision?: string;
   manifestSha256: string;
+  /** The check the labels file got. */
+  labelsDigestCheck: DigestCheckStatus;
 }
 
 export interface SelectOptions {
-  manifestPath: string;
+  /** Manifest parsed from the same bytes that were hashed for manifestSha256. */
+  manifest: DatasetManifest;
   rawDir: string;
   /** Local file names in rawDir, from readdir. */
   rawFiles: string[];
@@ -114,16 +158,7 @@ export interface SelectOptions {
  */
 export async function selectDatasetInputs(options: SelectOptions): Promise<SelectResult> {
   const problems: string[] = [];
-  const manifest = await readDatasetManifest(options.manifestPath);
-  if (!manifest) {
-    return {
-      inputs: [],
-      selected: [],
-      problems: [`${options.manifestPath} is not a dataset manifest`],
-      unlisted: [],
-      manifestSha256: options.manifestSha256,
-    };
-  }
+  const manifest = options.manifest;
 
   if (!options.datasetInfo) {
     problems.push('dataset.json is missing or unreadable, so no metadata can be checked');
@@ -167,9 +202,11 @@ export async function selectDatasetInputs(options: SelectOptions): Promise<Selec
       bytes: doc.bytes,
       sha256: doc.sha256,
       check: 'verified-against-dataset-metadata',
+      digestCheck: digestCheckFor(recorded),
     });
   }
 
+  let labelsDigestCheck: DigestCheckStatus = 'not-compared';
   if (manifest.labels && options.datasetInfo) {
     const recorded = options.datasetInfo.files.find((file) => file.path === manifest.labels?.path);
     if (!recorded) {
@@ -177,6 +214,7 @@ export async function selectDatasetInputs(options: SelectOptions): Promise<Selec
     } else if (recorded.sha256 !== manifest.labels.sha256) {
       problems.push('manifest labels hash does not match dataset.json');
     } else {
+      labelsDigestCheck = digestCheckFor(recorded);
       const local = await readAndHash(options.labelsPath).catch(() => undefined);
       if (!local) problems.push('labels file is missing');
       else if (local.sha256 !== manifest.labels.sha256) {
@@ -200,5 +238,6 @@ export async function selectDatasetInputs(options: SelectOptions): Promise<Selec
     source: manifest.source,
     revision: manifest.revision,
     manifestSha256: options.manifestSha256,
+    labelsDigestCheck,
   };
 }

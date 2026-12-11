@@ -56,7 +56,7 @@ describe('runPipeline', () => {
     });
 
     const report = await readReport(outputDir);
-    expect(report.schemaVersion).toBe(2);
+    expect(report.schemaVersion).toBe(3);
     expect(report.statuses.map((entry) => entry.status)).toEqual(['successful', 'successful']);
     const output = report.outputs.find((entry) => entry.documentId === 'clean')!;
     expect(output.sha256).toBe(sha256(Buffer.from(await readFile(join(outputDir, 'clean.json')))));
@@ -199,12 +199,27 @@ describe('runPipeline', () => {
     const inputDir = await makeInput(['clean.pdf', 'two-column.pdf']);
     const outputDir = await makeOutput();
 
+    const pdf = await readFile(join(inputDir, 'clean.pdf'));
     const result = await runPipeline({
       inputDir,
       outputDir,
       extractor: new FakeExtractor({ clean: ['{"term": "two years"}'] }),
       inputs: ['clean.pdf'],
       manifestSource: 'data/manifest.json',
+      manifest: {
+        sha256: sha256(Buffer.from('the exact manifest bytes')),
+        source: 'theatticusproject/cuad',
+        revision: 'rev-1',
+        documents: [
+          {
+            datasetPath: 'CUAD_v1/full_contract_pdf/Part_I/clean.pdf',
+            file: 'clean.pdf',
+            bytes: pdf.length,
+            sha256: sha256(pdf),
+            digestCheck: 'matched-recorded-metadata',
+          },
+        ],
+      },
     });
 
     expect(result.records.map((record) => record.documentId)).toEqual(['clean']);
@@ -212,6 +227,21 @@ describe('runPipeline', () => {
     expect(report.inputMode).toBe('manifest');
     expect(report.manifestSource).toBe('data/manifest.json');
     expect(report.manifest).toEqual(['clean']);
+    // The exact manifest bytes, not a hash of the id list.
+    expect(report.manifestSha256).toBe(sha256(Buffer.from('the exact manifest bytes')));
+    expect(report.dataset).toEqual({ source: 'theatticusproject/cuad', revision: 'rev-1' });
+    expect(report.inputs).toEqual([
+      {
+        documentId: 'clean',
+        datasetPath: 'CUAD_v1/full_contract_pdf/Part_I/clean.pdf',
+        file: 'clean.pdf',
+        bytes: pdf.length,
+        sha256: sha256(pdf),
+        digestCheck: 'matched-recorded-metadata',
+      },
+    ]);
+    expect(report.runId).toMatch(/^[0-9a-f]{64}$/);
+    expect(report.inputSetSha256).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it('rejects a named input that is not there', async () => {

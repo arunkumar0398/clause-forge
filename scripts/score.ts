@@ -6,12 +6,14 @@
  *   npm run score -- out/records data/labels/CUAD_v1.json --legacy
  *
  * The run report next to the records decides which inputs belong to the run,
- * which failed and which records the run actually wrote. Without a usable run
- * report the command stops, unless --legacy says these records are exploratory
- * input; a legacy result is never presented as authoritative.
+ * which failed and which records the run actually wrote. A valid report with no
+ * records still produces both reports: an all-failure run has coverage, status
+ * counts and end-to-end false negatives. Without a usable run report the command
+ * stops, unless --legacy says these records are exploratory input; a legacy
+ * result is never presented as authoritative. When the gold annotations cannot
+ * be read, coverage is still written and the metrics are marked unavailable.
  */
 import { execFileSync } from 'node:child_process';
-import { recordFileNames } from '../src/evaluateRun';
 import {
   evaluateRun,
   writeLocalScoreReport,
@@ -50,11 +52,6 @@ const labelsPath = positional[1] ?? 'data/labels/CUAD_v1.json';
 const legacy = flags.has('--legacy');
 const allowProvenanceMismatch = flags.has('--allow-provenance-mismatch');
 
-if ((await recordFileNames(recordsDir)).length === 0) {
-  console.error(`No JSON records in ${recordsDir}. Run the pipeline first.`);
-  process.exit(1);
-}
-
 function repositoryRevision(): string {
   if (process.env.GITHUB_SHA) return process.env.GITHUB_SHA.slice(0, 7);
   try {
@@ -81,6 +78,12 @@ try {
 
 const { run, report, local, text } = evaluation;
 
+if (!report.metrics.available) {
+  console.log(`metrics: UNAVAILABLE (${report.metrics.reason ?? 'no usable gold annotations'})`);
+  console.log('  run coverage and status counts below are still reported.');
+  console.log('');
+}
+
 console.log(`metric status: ${METRIC_STATUS}`);
 console.log(`  ${METRIC_REASON}`);
 console.log('');
@@ -98,7 +101,10 @@ console.log(formatCoverage(run));
 
 if (report.provenance.problems.length > 0 || report.provenance.notes.length > 0) {
   console.log('');
-  console.log(`provenance (${report.provenance.valid ? 'valid' : 'NOT valid'}):`);
+  console.log(
+    `provenance (${report.provenance.valid ? 'valid' : 'NOT valid'}, ` +
+      `manifest bytes re-verified: ${report.provenance.manifestReverified ? 'yes' : 'no'}):`,
+  );
   for (const problem of report.provenance.problems) console.log(`  problem: ${problem}`);
   for (const note of report.provenance.notes) console.log(`  note: ${note}`);
 }

@@ -2,7 +2,7 @@ import { dirname, join } from 'node:path';
 import { mkdir, mkdtemp, readdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
-import { canReuse, checkBytes, reuseReason } from '../src/cuadFetch';
+import { canReuse, checkBytes, reuseCheck, reuseReason } from '../src/cuadFetch';
 import { gitBlobSha1, sha256 } from '../src/provenance';
 
 const bytes = Buffer.from('pretend this is a contract pdf');
@@ -51,6 +51,25 @@ describe('CUAD download reuse', () => {
     expect(bare.verified).toBe(false);
     expect(bare.upstream).toBeUndefined();
     expect(bare.sha256).toBe(recorded.sha256);
+  });
+
+  it('reuses without an upstream digest as a local identity check only', () => {
+    const bare = { path, size: bytes.length };
+    expect(reuseCheck(recorded, 'rev-a', 'rev-a', bare, bytes)).toBe('local-identity');
+    expect(reuseCheck(recorded, 'rev-a', 'rev-b', bare, bytes)).toBeUndefined();
+    expect(reuseCheck(recorded, 'rev-a', 'rev-a', listed, bytes)).toBe('upstream-digest');
+  });
+
+  it('checks every listed digest and keeps the first', () => {
+    const lfs = sha256(bytes);
+    const both = { ...listed, lfsSha256: lfs };
+    expect(checkBytes(bytes, both)).toMatchObject({ verified: true });
+    expect(checkBytes(bytes, both).upstream?.source).toBe('huggingface-lfs');
+
+    const wrong = checkBytes(bytes, { ...both, lfsSha256: 'f'.repeat(64) });
+    expect(wrong.verified).toBe(false);
+    expect(wrong.upstream).toMatchObject({ algorithm: 'sha256', verified: false });
+    expect(canReuse(recorded, 'rev-a', 'rev-a', { ...both, lfsSha256: 'f'.repeat(64) }, bytes)).toBe(false);
   });
 
   it('rejects bytes that do not match the host digest', () => {

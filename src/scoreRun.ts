@@ -129,6 +129,12 @@ export interface Coverage {
   endToEndAuthoritative: boolean;
   /** True when a run report gave the expected document list. */
   manifestKnown: boolean;
+  /**
+   * False when the CUAD labels could not be read or validated. Status and
+   * coverage counts are still valid for the run, but every gold-derived count
+   * (documentsWithGold, labelCoverage, all metrics) is unknown, not zero.
+   */
+  goldKnown: boolean;
   /** Documents the run was asked to process. */
   inputDocuments: number;
   /** Inputs with a current-run record (scored, unmatched or ambiguous). */
@@ -198,6 +204,12 @@ export interface ScoreOptions {
   mismatchedRecords?: string[];
   /** True only for a validated run report with a matching manifest. */
   authoritative?: boolean;
+  /**
+   * False when the labels could not be read or validated. The returned metric
+   * arrays are then empty and coverage.goldKnown is false, so callers cannot
+   * mistake missing annotations for zero gold spans.
+   */
+  goldKnown?: boolean;
 }
 
 function groupBy<T>(items: T[], keyOf: (item: T) => string): Map<string, T[]> {
@@ -221,6 +233,7 @@ export function scoreRun(
   options: ScoreOptions = {},
 ): RunScore {
   const goldByKey = groupBy(labels.documents, (label) => documentKey(label.documentId));
+  const goldKnown = options.goldKnown !== false;
 
   const authoritative = options.authoritative === true && options.manifest !== undefined;
   const manifest =
@@ -421,8 +434,9 @@ export function scoreRun(
 
   const coverage: Coverage = {
     authoritative,
-    endToEndAuthoritative: authoritative,
+    endToEndAuthoritative: authoritative && goldKnown,
     manifestKnown: options.manifest !== undefined,
+    goldKnown,
     inputDocuments: manifest.length,
     processed: statusCounts.scored + statusCounts.unmatched + statusCounts.ambiguous,
     failed: statusCounts.failed,
@@ -460,7 +474,7 @@ export function scoreRun(
     endToEnd: {
       fields: endToEndFields,
       macroF1: macroF1(endToEndFields.filter((field) => field.field !== 'ALL')),
-      authoritative,
+      authoritative: authoritative && goldKnown,
     },
     overlapFields,
     macro: {
@@ -504,7 +518,14 @@ export function formatRunScore(run: RunScore): string {
 /** The definitions behind the coverage numbers. */
 export function formatStatusDefinitions(): string {
   return [
-    'input status, highest precedence first:',
+    'run status, one per manifest input (from the run report):',
+    '  successful  a record was written and hashed',
+    '  failed      the run reported an error; no record from this run',
+    '  rejected    refused before processing (duplicate id, collision, missing input)',
+    'run counting: documents = number of unique manifest ids, records = successful,',
+    'failed = failed, rejected = rejected. An input has exactly one run status.',
+    '',
+    'evaluation status, highest precedence first:',
     '  rejected    refused before processing (duplicate id, output collision, missing input)',
     '  failed      the current run reported an error; no record from this run',
     '  mismatched  a record exists but its bytes do not match the run report',
@@ -513,8 +534,14 @@ export function formatStatusDefinitions(): string {
     '  ambiguous   the record or label identity is not unique, so it is not scored',
     '  unmatched   a current-run record has no CUAD label',
     '  scored      a current-run record matched exactly one label',
-    'only scored inputs enter the table; every other status keeps its gold spans',
-    'in the end-to-end denominator.',
+    '',
+    'evaluation counting:',
+    '  processed = scored + unmatched + ambiguous (a current-run record was read)',
+    '  only scored inputs add true or false positives to the table.',
+    '  every input with a known gold label adds its gold spans to the end-to-end',
+    '  denominator once, so failed and rejected inputs add false negatives.',
+    '  rejected inputs never add false positives: they produced no prediction.',
+    '  when the labels are unavailable, no gold count and no metric is reported.',
   ].join('\n');
 }
 
@@ -524,6 +551,9 @@ export function formatCoverage(run: RunScore): string {
   const s = c.statusCounts;
   const lines = [
     `mode:                   ${c.authoritative ? 'authoritative run report' : 'legacy (records only, not authoritative)'}`,
+    ...(c.goldKnown
+      ? []
+      : ['gold annotations:       unavailable (no gold count or metric is reported)']),
     `input documents:        ${c.inputDocuments}${c.manifestKnown ? '' : ' (manifest unknown: records only)'}`,
     `processed:              ${c.processed}`,
     `failed:                 ${c.failed}`,

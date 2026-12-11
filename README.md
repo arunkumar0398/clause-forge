@@ -98,18 +98,29 @@ The code lives in `src/score.ts` (`exact-text-span-v2`, status `exploratory`).
 
 ## Input status and the run report
 
-A run writes `run-report.json` next to the records. It holds:
+A run writes `run-report.json` next to the records. It is schema 3 and holds:
 
-- `runId`, `startedAt`, `finishedAt`, and `manifestSha256`;
-- the input mode (`directory` or `manifest`) and the manifest path when one was
-  used;
-- the manifest (one entry per unique document id);
-- one `status` per manifest entry: `successful`, `failed` or `rejected`;
-- preflight issues: `duplicate-id`, `output-collision`, `missing-input`,
+- `runId`, `startedAt`, `finishedAt`;
+- `inputMode` (`directory` or `manifest`), the local `manifestSource` path, and
+  `manifestSha256`, the SHA-256 of the **exact manifest bytes** (empty in
+  directory mode);
+- `dataset` (`source`, `revision`, `labelsSha256`) when a manifest was used;
+- `inputs`: one identity per input (document id, logical dataset path, local file
+  name, byte count, local SHA-256, digest-check status), and `inputSetSha256`;
+- `manifest` (one entry per unique document id) and exactly one `status` per
+  entry: `successful` (a record was written), `failed` (the run reported an
+  error) or `rejected` (refused before processing);
+- `preflight` issues: `duplicate-id`, `output-collision`, `missing-input`,
   `not-a-pdf`;
 - every failure with its error name and message;
 - `outputs`: each written record file with its byte count and SHA-256;
 - the provider, model, prompt hash, parameters, and the opaque prompt-id map.
+
+Counting rules: `documents` is the number of unique manifest ids, `records` is
+the number of `successful`, `failed` and `rejected` are the counts of those
+statuses, and the three add up to `documents`. The evaluator checks these rules,
+that every output belongs to a successful id with a unique id and file name, and
+that output names stay inside the records folder.
 
 The model sees `doc-<hash>`, not the contract file name. The map stays local.
 
@@ -117,6 +128,41 @@ The model sees `doc-<hash>`, not the contract file name. The map stays local.
 paths and exception messages. The shareable artifact is `score-report.json`; see
 "Output artifacts" below.
 
+### Run id and input binding
+
+A run id is the SHA-256 of the report schema, the input mode, the exact
+manifest-byte hash (empty in directory mode), the dataset source and revision,
+and the sorted input identities (document id, logical dataset path, byte count,
+local SHA-256). It uses no clock, no status and no score, so scoring cannot
+change it. The evaluator recomputes it and rejects a report whose id contradicts
+its inputs.
+
+A manifest-mode run reads the manifest **once**: those exact bytes are hashed and
+parsed, so the reported hash names the bytes that selected the inputs, and each
+selected input records its local byte count and SHA-256. During scoring, a
+supplied manifest must match that byte hash, source, revision, labels hash,
+selected ids, paths and hashes, and the selected local files are hashed again.
+Any difference stops the command. A different manifest is never attached to a
+run, and a manifest is refused for a directory-mode run.
+
+If a manifest-mode run is scored without the original manifest file, coverage
+still uses the identities and hashes the run report recorded, the report says
+`provenance.manifestReverified: false`, and it does not claim the manifest bytes
+were checked. A run whose recorded identities are missing or invalid is not
+authoritative.
+
+Each input has exactly one digest-check status:
+
+| Status | What it establishes |
+| --- | --- |
+| `verified-against-upstream-digest` | the bytes matched a digest from the dataset host |
+| `matched-recorded-metadata` | the bytes matched only the downloader's own size and SHA-256 record; they did not change locally |
+| `not-compared` | no digest comparison was made |
+
+Directory mode records each selected input the same way with `not-compared`, and
+the report states that no dataset manifest was used.
+
+### Preflight
 ### Preflight
 
 Before any model call, the run checks the input names:
@@ -139,13 +185,15 @@ npm run score -- out/records data/labels/CUAD_v1.json --manifest data/manifest.j
 npm run score -- out/records data/labels/CUAD_v1.json --legacy
 ```
 
-The run report and its manifest decide which inputs belong to the run. A record
-is scored only when all of these hold:
+The run report and its recorded inputs decide which inputs belong to the run. A
+record is scored only when all of these hold:
 
-1. the run report is **valid** (schema 2 or newer, a `runId`, one status per
-   manifest id, counts and outputs that agree with the statuses),
+1. the run report is **valid**: schema 3, a recomputed `runId`, one enum status
+   per manifest id, counts, failures and outputs that agree, safe output names,
+   a matching input-set hash, and the required manifest binding when a manifest
+   was used;
 2. the record file is listed in the run's `outputs` and its bytes and
-   `documentId` match the recorded hash,
+   `documentId` match the recorded hash;
 3. exactly one CUAD label shares its key, and no other record shares that key.
 
 Failing any of these, the input keeps an explicit status and is not scored.
@@ -162,6 +210,22 @@ Status precedence, highest first:
 | `unmatched` | current-run record has no CUAD label | not scored | no gold to count |
 | `scored` | current-run record matched one label | scored | scored once |
 
+Counting rules: `processed` = `scored` + `unmatched` + `ambiguous`, because a
+current-run record was read for each. Only `scored` inputs add true or false
+positives. Every manifest input with a known gold label adds its gold spans once
+to the end-to-end denominator, so `rejected`, `failed`, `missing`, `stale`,
+`mismatched` and `ambiguous` inputs add false negatives. A rejected input never
+adds a false positive, because it produced no prediction.
+
+An all-failure run is normal input. A valid report with zero records still writes
+the shareable report, the local report, the status summary and the end-to-end
+counts. Only a run with neither a valid report nor any record stops.
+
+If the CUAD labels cannot be read or validated, the command still writes the
+validated coverage and status counts, but `metrics.available` is `false`,
+`coverage.goldKnown` is `false`, and the metric arrays are empty. Unavailable
+annotations are reported as unavailable, never as zero gold spans.
+
 End-to-end counts each gold document **once**, keyed by its normalised identity.
 If two manifest entries map to one label, its spans enter the denominator once
 and the duplicate label key is reported. Unmatched records and unmatched gold
@@ -170,14 +234,10 @@ labels are listed separately; neither is silently dropped.
 Without a usable run report the command stops. `--legacy` scores the records on
 disk as exploratory, non-authoritative input: the report says
 `mode.legacy: true`, `manifestKnown: false`, and `endToEnd.authoritative: false`.
-Legacy mode never turns invalid provenance into an authoritative result. With
-neither a valid report nor any records, the command fails.
-
-`--allow-provenance-mismatch` exists for local debugging only. It does not make
-the result authoritative.
-
-Unmatched inputs and unmatched gold labels are listed separately. `entries`
-carries one status per manifest input, and `statusCounts` totals them.
+Legacy mode cannot make invalid current-run provenance authoritative: a manifest
+or input mismatch stops the command, with or without `--legacy`.
+`--allow-provenance-mismatch` exists for local debugging of the labels hash only;
+it marks the metric unavailable and does not make the result authoritative.
 
 ## Output artifacts: shareable and local
 
@@ -186,12 +246,17 @@ The score command writes two files:
 | File | Share? | Holds |
 | --- | --- | --- |
 | `score-report.json` | yes | metrics, statuses, counts, hashes, opaque ids |
-| `score-report.local.json` | no | real document ids, gold titles, exception messages, prompt-id map |
+| `score-report.local.json` | no | real document ids, gold titles, local paths, exception messages, prompt-id map and input filenames |
 
-The shareable report uses `doc-<hash>` ids for its manifest, coverage entries and
-documents. It has no absolute paths, no contract or gold titles, no raw exception
-messages, and no lookup maps. It does carry dataset revision, the labels hash,
-sorted input hashes for the selected dataset files, and the taxonomy.
+The shareable report uses `doc-<hash>` ids for its inputs, coverage entries and
+documents. It has no absolute paths, no manifest path, no contract or gold
+names, no dataset file paths, no raw exception messages, and no lookup maps. It
+carries the dataset revision, the labels hash, the manifest-byte hash, the
+input-set hash and per-input hashes (with an opaque id, never a path).
+
+Those ids are deterministic hashes, so they are **pseudonymous, not
+anonymizing**. Someone who can guess a document name can confirm a match. Do not
+publish a shareable report next to a name list.
 
 The local file exists only to debug a run. Do not paste it into an issue.
 
@@ -209,10 +274,12 @@ The script pins one dataset commit and records it. For each file it:
 - records the SHA-256 of the bytes it wrote.
 
 A local file is reused only when the recorded revision is the requested one and
-its bytes still match both the record and the host digests. A revision change
-downloads again, even when the new file has the same size. A file the host gives
-no digest for is recorded as a local identity hash, never as upstream
-verification.
+its bytes still match the record. When the host lists digests, every one of them
+must match too. When the host lists none, reuse is allowed as a **local identity
+check** only: it proves the bytes did not change locally, not that the host still
+serves them, and the card records an identity hash. A revision change downloads
+again, even when the new file has the same size. If the host lists more than one
+digest, all are checked and only the first is kept in the card.
 
 It writes `data/labels/dataset.json` (source, revision, per-file hashes and what
 was verified) and `data/manifest.json` (the selected files with dataset paths and
@@ -241,27 +308,28 @@ the folder is used and the report says `inputMode: directory`.
 
 ## Report schema
 
-`score-report.json` (schema version 2) holds:
+`score-report.json` (schema version 3) holds:
 
 ```
 schemaVersion, generatedAt, repository
 metric     { status: "exploratory", reason, unit, limitations[] }
+metrics    { available, goldAnnotations: "read" | "missing" | "invalid", reason? }
 scoring    { version, normalization, exactRule, overlapRule, overlapThreshold,
              aggregation, macroRule, endToEndRule, offsetRule }
-mode       { authoritative, legacy, manifestKnown, inputMode, manifestSource?, note }
-run        { runId, manifestKnown, manifestSha256, manifestOpaque[],
+mode       { authoritative, legacy, manifestKnown, inputMode, note }
+run        { runId, manifestKnown, manifestSha256, inputSetSha256, manifestOpaque[],
              model, provider, promptHash, promptHashSource, parameters, startedAt? }
 dataset    { source, revision, labelsPath, labelsVersion, labelsSha256,
              recordedLabelsSha256, labelsCheck, filesRecorded, manifest? }
-provenance { valid, problems[], notes[], hashes[], outputs{claimed,verified,missing,mismatched} }
+provenance { valid, manifestReverified, problems[], notes[], hashes[], outputs{claimed,verified,missing,mismatched} }
 taxonomy   { version, mapped[], review[], unsupported[], unknown[], spanTotals,
              unsupportedProductFields[] }
-coverage   { authoritative, endToEndAuthoritative, manifestKnown, inputDocuments,
-             processed, failed, rejected, missingOutputs[], staleRecords[],
-             entries[], statusCounts, documentsWithGold, documentsWithMappedGold,
-             matchedIdentities, unmatchedIdentities[], unmatchedGold[], unscorable[],
-             scoredDocuments, duplicateRecordKeyCount, duplicateGoldKeyCount,
-             labelCoverage[] }
+coverage   { authoritative, endToEndAuthoritative, manifestKnown, goldKnown,
+             inputDocuments, processed, failed, rejected, missingOutputs[],
+             staleRecords[], entries[], statusCounts, documentsWithGold,
+             documentsWithMappedGold, matchedIdentities, unmatchedIdentities[],
+             unmatchedGold[], unscorable[], scoredDocuments,
+             duplicateRecordKeyCount, duplicateGoldKeyCount, labelCoverage[] }
 fields     [{ field, tp, fp, fn, goldSpans, predictions, precision, recall, f1 }]
 endToEnd   { fields[], macroF1, authoritative }
 overlap    { threshold, fields[], macroF1 }
@@ -269,6 +337,15 @@ macro      { exactF1, overlapF1 }
 documents  [{ documentId, goldTitle, exact[], overlap[] }]
 failures   [{ documentId, error }]
 ```
+
+When `metrics.available` is `false`, `fields`, `endToEnd.fields`, `overlap.fields`
+and `documents` are empty. `coverage.goldKnown` is `false`, so a zero there means
+"unknown", not "no gold spans".
+
+What validation proves: the report agrees with itself and with the recorded
+inputs, and the checked bytes are the recorded bytes. What it does not prove: the
+hashes are not a digital signature, so a person who rewrites a report and every
+hash together is not detected, and there is no audit log.
 
 `dataset.revision` and `repository` read `unknown` when the caller or the
 downloader could not supply them.
@@ -293,6 +370,8 @@ with a live run, the metric stays **exploratory** (see the first section).
   exceed the model context or the request timeout; the run records the failure
   and continues, but the document is then unscored.
 - The pipeline has no redaction, no access control and no audit log.
+- Hashes tie a report to bytes; they are not a signature. A report that someone
+  rewrote together with its hashes cannot be told apart from the original.
 
 These are required work before confidential or production use, not finished
 features.

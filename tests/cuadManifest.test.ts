@@ -1,8 +1,12 @@
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { selectDatasetInputs } from '../src/cuadManifest';
+import {
+  parseDatasetManifest,
+  readDatasetManifestBytes,
+  selectDatasetInputs,
+} from '../src/cuadManifest';
 import type { DatasetInfo } from '../src/provenance';
 import { sha256 } from '../src/provenance';
 
@@ -78,13 +82,16 @@ async function setup(options: {
   await writeFile(manifestPath, JSON.stringify(options.manifest ?? manifestBody()));
 
   const rawFiles = ['a.pdf', 'b.pdf', ...(options.withOld ? ['old.pdf'] : [])];
+  const bytes = await readFile(manifestPath);
+  const manifest = parseDatasetManifest(JSON.parse(bytes.toString('utf8')));
+  if (!manifest) throw new Error('test manifest is not valid');
   return selectDatasetInputs({
-    manifestPath,
+    manifest,
     rawDir,
     rawFiles,
     datasetInfo: options.info ?? datasetInfo(),
     labelsPath: join(base, 'CUAD_v1.json'),
-    manifestSha256: 'manifest-hash',
+    manifestSha256: sha256(bytes),
   });
 }
 
@@ -98,6 +105,8 @@ describe('selectDatasetInputs', () => {
     expect(result.selected[0]).toMatchObject({
       check: 'verified-against-dataset-metadata',
       sha256: sha256(pdfA),
+      // dataset.json records the hash but no upstream digest.
+      digestCheck: 'matched-recorded-metadata',
     });
   });
 
@@ -133,8 +142,9 @@ describe('selectDatasetInputs', () => {
   });
 
   it('stops when the manifest file is not a dataset manifest', async () => {
-    const result = await setup({ manifest: { hello: 'world' } });
-    expect(result.inputs).toEqual([]);
-    expect(result.problems[0]).toMatch(/not a dataset manifest/);
+    const base = await mkdtemp(join(tmpdir(), 'clause-forge-manifest-bad-'));
+    const path = join(base, 'manifest.json');
+    await writeFile(path, JSON.stringify({ hello: 'world' }));
+    expect(await readDatasetManifestBytes(path)).toBeUndefined();
   });
 });

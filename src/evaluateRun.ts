@@ -1,16 +1,20 @@
 import { readdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { parseLabels } from './loadLabels';
 import type { CuadLabels } from './loadLabels';
 import { scoreRun } from './scoreRun';
 import type { LabelCoverage, RunScore, StatusCounts } from './scoreRun';
-import { REPORT_FILE, REPORT_SCHEMA_VERSION } from './runPipeline';
-import type { RunReport } from './runPipeline';
+import {
+  REPORT_FILE,
+  REPORT_SCHEMA_VERSION,
+  computeInputSetSha256,
+  computeRunId,
+} from './runPipeline';
+import type { DigestCheckStatus, RunInputIdentity, RunReport } from './runPipeline';
 import { opaqueDocumentId } from './ids';
 import {
   checksumFor,
   fileFor,
-  manifestSha256,
   readAndHash,
   readDatasetInfo,
   sha256,
@@ -25,7 +29,7 @@ import {
   SCORING_VERSION,
 } from './score';
 import { PROMPT_HASH } from './geminiExtractor';
-import { parseDatasetManifest, readDatasetManifest } from './cuadManifest';
+import { readDatasetManifestBytes } from './cuadManifest';
 import type { DatasetManifest } from './cuadManifest';
 import type { DocumentRecord } from './types';
 
@@ -33,25 +37,43 @@ import type { DocumentRecord } from './types';
  * The shareable report, written next to the records.
  *
  * It must stand on its own outside this machine: every document id is an opaque
- * hash, there are no absolute paths, no contract file names, no gold titles, no
- * exception messages and no prompt-id map. The local-only companion file
- * (`score-report.local.json`) holds those details for debugging.
+ * pseudonym, there are no absolute paths, no contract or gold names, no dataset
+ * file paths, no exception messages and no prompt-id map. The local-only
+ * companion file (`score-report.local.json`) holds those details for debugging.
+ *
+ * The opaque ids are deterministic hashes of the real ids. They are
+ * pseudonymous, not anonymizing: a person who can guess a document name can
+ * confirm a match. Never publish a shareable report next to a name list.
  */
 export const SCORE_REPORT_FILE = 'score-report.json';
 export const LOCAL_SCORE_REPORT_FILE = 'score-report.local.json';
-export const REPORT_SCHEMA_VERSION_SCORE = 2;
+export const REPORT_SCHEMA_VERSION_SCORE = 3;
 
 const LABELS_FILE = 'CUAD_v1/CUAD_v1.json';
+/** Logical name used in the shareable report. Never the user's local path. */
+const MANIFEST_LOGICAL_PATH = 'data/manifest.json';
 
 const MODE = {
-  authoritative: 'A validated run report and its matching manifest define the input set, failures and outputs.',
-  legacy: 'No valid run report was used. Records on disk are scored as exploratory input; manifest coverage and end-to-end metrics are not authoritative.',
+  authoritative:
+    'A validated run report and its recorded inputs define the input set, statuses, failures and outputs.',
+  legacy:
+    'No valid run report was used. Records on disk are scored as exploratory input; manifest coverage and end-to-end metrics are not authoritative.',
 } as const;
+
+const DIGEST_CHECKS: DigestCheckStatus[] = [
+  'verified-against-upstream-digest',
+  'matched-recorded-metadata',
+  'not-compared',
+];
+
+const RUN_STATUSES = ['successful', 'failed', 'rejected'] as const;
 
 export interface ProvenanceHash {
   what: 'labels' | 'input';
-  /** Logical dataset path, never a local path. */
+  /** Fixed logical dataset path, for the labels file only. */
   path?: string;
+  /** Opaque document id for an input. */
+  documentId?: string;
   algorithm: 'sha256';
   value: string;
   /**
@@ -67,6 +89,8 @@ export interface ShareableCoverage {
   authoritative: boolean;
   endToEndAuthoritative: boolean;
   manifestKnown: boolean;
+  /** False when the labels are unavailable: every gold-derived count is unknown. */
+  goldKnown: boolean;
   inputDocuments: number;
   processed: number;
   failed: number;
@@ -97,6 +121,16 @@ export interface ScoreReport {
     unit: string;
     limitations: string[];
   };
+  /**
+   * Whether the metric numbers are present at all. `available: false` means the
+   * gold annotations could not be read or validated: the fields below are empty
+   * on purpose and no zero count means "no gold spans".
+   */
+  metrics: {
+    available: boolean;
+    goldAnnotations: 'read' | 'missing' | 'invalid';
+    reason?: string;
+  };
   scoring: {
     version: string;
     normalization: string;
@@ -113,13 +147,15 @@ export interface ScoreReport {
     legacy: boolean;
     manifestKnown: boolean;
     inputMode: 'directory' | 'manifest' | 'unknown';
-    manifestSource?: string;
     note: string;
   };
   run: {
     runId: string | null;
     manifestKnown: boolean;
+    /** SHA-256 over the exact manifest bytes; empty in directory mode. */
     manifestSha256: string;
+    /** SHA-256 over the sorted recorded input identities. */
+    inputSetSha256: string;
     manifestOpaque: string[];
     model: string;
     provider: string;
@@ -135,12 +171,14 @@ export interface ScoreReport {
     labelsVersion: string;
     labelsSha256: string;
     recordedLabelsSha256: string | null;
-    labelsCheck: 'verified' | 'mismatch' | 'not-recorded';
+    labelsCheck: 'verified' | 'mismatch' | 'not-recorded' | 'unavailable';
     filesRecorded: number;
     manifest?: { path: string; sha256: string; selected: number };
   };
   provenance: {
     valid: boolean;
+    /** True only when the exact manifest bytes were read again during scoring. */
+    manifestReverified: boolean;
     problems: string[];
     /** Weaker but not invalid provenance, e.g. no recorded hash to compare. */
     notes: string[];
@@ -178,9 +216,14 @@ export interface LocalScoreReport {
   runId: string | null;
   /** Real document ids, in manifest order. */
   manifest: string[];
+  /** Recorded input identities, including local file names. Debugging only. */
+  inputs: RunInputIdentity[];
+  /** Local manifest path, when one was used. */
+  manifestPath?: string;
   /** Opaque id -> real document id/gold title. Debugging only. */
   documents: Array<{ documentId: string; goldTitle: string }>;
   failures: Array<{ documentId: string; error: string; message?: string }>;
+  runProblems: string[];
   promptIds: Record<string, string>;
   notes: string[];
 }
@@ -191,14 +234,57 @@ export interface OutputVerification {
   mismatched: string[];
 }
 
-/** The report is authoritative only when every field agrees with itself. */
+/**
+ * A safe output file name: one plain file directly inside the records folder.
+ * Absolute paths, drive letters, separators and `..` are rejected, so a report
+ * cannot point the evaluator outside its own folder.
+ */
+export function isSafeOutputFile(file: string): boolean {
+  if (file.length === 0 || file.length > 255) return false;
+  if (!file.endsWith('.json')) return false;
+  if (isAbsolute(file)) return false;
+  if (/^[A-Za-z]:/.test(file)) return false;
+  if (file.includes('/') || file.includes('\\')) return false;
+  if (file.includes('..')) return false;
+  if (file !== file.trim()) return false;
+  return true;
+}
+
+function isHex64(value: string): boolean {
+  return /^[0-9a-f]{64}$/.test(value);
+}
+
+function duplicateValues(values: string[]): string[] {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const value of values) {
+    if (seen.has(value)) repeated.add(value);
+    seen.add(value);
+  }
+  return [...repeated];
+}
+
+/**
+ * Check a run report against itself. Returns safe messages: opaque ids only, no
+ * local paths, no filenames and no exception text.
+ *
+ * What this proves: the report's counts, statuses, inputs and outputs agree, its
+ * ids are unique, its output names stay inside the records folder, and its runId
+ * matches the documented input facts. What it does not prove: that a person did
+ * not rewrite the report and every hash together. Hashes are integrity checks,
+ * not a signature and not an audit trail. The exact-manifest-byte check needs
+ * the manifest file and happens during scoring (see evaluateRun).
+ */
 export function validateRunReport(report: RunReport): string[] {
   const problems: string[] = [];
   if (report.schemaVersion < REPORT_SCHEMA_VERSION) {
     problems.push(`run report schema ${report.schemaVersion} is older than ${REPORT_SCHEMA_VERSION}`);
   }
-  if (typeof report.runId !== 'string' || report.runId.length === 0) {
-    problems.push('run report has no runId');
+  if (typeof report.runId !== 'string' || !isHex64(report.runId)) {
+    problems.push('run report has no valid runId');
+  }
+  if (report.inputMode !== 'directory' && report.inputMode !== 'manifest') {
+    problems.push('run report has an unknown input mode');
   }
   if (!Array.isArray(report.manifest) || report.manifest.length !== report.documents) {
     problems.push('manifest length does not match documents');
@@ -207,14 +293,35 @@ export function validateRunReport(report: RunReport): string[] {
     problems.push('run report has no statuses');
     return problems;
   }
+  if (!Array.isArray(report.outputs)) {
+    problems.push('run report has no outputs');
+    return problems;
+  }
+  if (!Array.isArray(report.inputs)) {
+    problems.push('run report has no input identities');
+    return problems;
+  }
+  if (!Array.isArray(report.failures)) {
+    problems.push('run report has no failures list');
+    return problems;
+  }
 
   const manifest = report.manifest ?? [];
+  const manifestIds = new Set(manifest);
+  if (manifestIds.size !== manifest.length) {
+    problems.push('manifest repeats a document id');
+  }
+
   const statusById = new Map<string, number>();
   for (const entry of report.statuses) {
+    if (!entry || typeof entry.documentId !== 'string') {
+      problems.push('a status entry has no document id');
+      continue;
+    }
+    if (!RUN_STATUSES.includes(entry.status)) {
+      problems.push(`a status for ${opaqueDocumentId(entry.documentId)} is not in the status enum`);
+    }
     statusById.set(entry.documentId, (statusById.get(entry.documentId) ?? 0) + 1);
-  }
-  if (statusById.size !== manifest.length) {
-    problems.push('statuses and manifest name different inputs');
   }
   for (const documentId of manifest) {
     if (statusById.get(documentId) !== 1) {
@@ -222,27 +329,134 @@ export function validateRunReport(report: RunReport): string[] {
       break;
     }
   }
-
-  const successes = report.statuses.filter((entry) => entry.status === 'successful');
-  if (!Array.isArray(report.outputs) || report.outputs.length !== successes.length) {
-    problems.push('outputs do not match the successful statuses');
-  }
-  for (const output of report.outputs ?? []) {
-    const status = report.statuses.find((entry) => entry.documentId === output.documentId);
-    if (status?.status !== 'successful') {
-      problems.push('an output belongs to an input the run did not mark successful');
+  for (const documentId of statusById.keys()) {
+    if (!manifestIds.has(documentId)) {
+      problems.push('a status names an input that is not in the manifest');
       break;
     }
   }
-  if (report.records !== successes.length) {
+
+  const statusOf = (id: string) => report.statuses.find((entry) => entry.documentId === id)?.status;
+  const successful = report.statuses.filter((entry) => entry.status === 'successful');
+  const failed = report.statuses.filter((entry) => entry.status === 'failed');
+  const rejected = report.statuses.filter((entry) => entry.status === 'rejected');
+
+  if (report.records !== successful.length) {
     problems.push('record count does not match successful statuses');
   }
-  if (report.failed !== report.statuses.filter((entry) => entry.status === 'failed').length) {
+  if (report.failed !== failed.length) {
     problems.push('failed count does not match failed statuses');
   }
-  if (report.rejected !== report.statuses.filter((entry) => entry.status === 'rejected').length) {
+  if (report.rejected !== rejected.length) {
     problems.push('rejected count does not match rejected statuses');
   }
+  if (successful.length + failed.length + rejected.length !== manifest.length) {
+    problems.push('status counts do not add up to the manifest');
+  }
+
+  if (duplicateValues(report.failures.map((failure) => failure.documentId)).length > 0) {
+    problems.push('failures repeat a document id');
+  }
+  const failedIds = new Set(failed.map((entry) => entry.documentId));
+  for (const failure of report.failures) {
+    if (!failedIds.has(failure.documentId)) {
+      problems.push(`failure list names ${opaqueDocumentId(failure.documentId)}, which is not failed`);
+      break;
+    }
+  }
+  for (const documentId of failedIds) {
+    if (!report.failures.some((failure) => failure.documentId === documentId)) {
+      problems.push(`failed input ${opaqueDocumentId(documentId)} has no failure entry`);
+      break;
+    }
+  }
+
+  if (duplicateValues(report.outputs.map((output) => output.documentId)).length > 0) {
+    problems.push('outputs repeat a document id');
+  }
+  if (duplicateValues(report.outputs.map((output) => output.file)).length > 0) {
+    problems.push('outputs repeat a file name');
+  }
+  if (report.outputs.length !== successful.length) {
+    problems.push('outputs do not match the successful statuses');
+  }
+  for (const output of report.outputs) {
+    if (statusOf(output.documentId) !== 'successful') {
+      problems.push('an output belongs to an input the run did not mark successful');
+      break;
+    }
+    if (!isSafeOutputFile(output.file)) {
+      problems.push(`output ${opaqueDocumentId(output.documentId)} has an unsafe file name`);
+    }
+    if (!isHex64(output.sha256)) {
+      problems.push(`output ${opaqueDocumentId(output.documentId)} has no valid SHA-256`);
+    }
+  }
+  for (const entry of successful) {
+    if (!report.outputs.some((output) => output.documentId === entry.documentId)) {
+      problems.push(`successful input ${opaqueDocumentId(entry.documentId)} has no output entry`);
+      break;
+    }
+  }
+
+  if (duplicateValues(report.inputs.map((input) => input.documentId)).length > 0) {
+    problems.push('input identities repeat a document id');
+  }
+  if (report.inputs.length !== manifest.length) {
+    problems.push('input identities do not match the manifest');
+  }
+  for (const input of report.inputs) {
+    if (!manifestIds.has(input.documentId)) {
+      problems.push('an input identity names an id that is not in the manifest');
+      break;
+    }
+    if (!DIGEST_CHECKS.includes(input.digestCheck)) {
+      problems.push(`input ${opaqueDocumentId(input.documentId)} has an unknown digest check`);
+    }
+    if ((input.bytes === undefined) !== (input.sha256 === undefined)) {
+      problems.push(`input ${opaqueDocumentId(input.documentId)} has a byte count without a hash`);
+    }
+    if (input.sha256 !== undefined && !isHex64(input.sha256)) {
+      problems.push(`input ${opaqueDocumentId(input.documentId)} has no valid SHA-256`);
+    }
+  }
+
+  if (report.inputMode === 'manifest') {
+    if (!isHex64(report.manifestSha256 ?? '')) {
+      problems.push('manifest mode has no exact-byte manifest hash');
+    }
+    if (!report.dataset || typeof report.dataset.source !== 'string' || typeof report.dataset.revision !== 'string') {
+      problems.push('manifest mode does not record the dataset source and revision');
+    }
+  } else {
+    if (report.manifestSha256 !== '') {
+      problems.push('directory mode must not claim a manifest-byte hash');
+    }
+    if (report.dataset !== undefined) {
+      problems.push('directory mode must not record a dataset manifest');
+    }
+  }
+
+  if (typeof report.inputSetSha256 !== 'string' || !isHex64(report.inputSetSha256)) {
+    problems.push('run report has no valid input-set hash');
+  } else if (report.inputSetSha256 !== computeInputSetSha256(report.inputs)) {
+    problems.push('input-set hash does not match the recorded inputs');
+  }
+
+  if (isHex64(report.runId ?? '')) {
+    const expected = computeRunId({
+      schemaVersion: report.schemaVersion,
+      inputMode: report.inputMode,
+      manifestSha256: report.manifestSha256 ?? '',
+      source: report.dataset?.source,
+      revision: report.dataset?.revision,
+      inputs: report.inputs,
+    });
+    if (expected !== report.runId) {
+      problems.push('runId does not match its documented inputs');
+    }
+  }
+
   return problems;
 }
 
@@ -255,6 +469,10 @@ export async function verifyOutputs(
   const missing: string[] = [];
   const mismatched: string[] = [];
   for (const output of report.outputs) {
+    if (!isSafeOutputFile(output.file)) {
+      mismatched.push(output.documentId);
+      continue;
+    }
     let bytes: Buffer;
     try {
       bytes = await readFile(join(dir, output.file));
@@ -298,11 +516,26 @@ export function parseRunReport(raw: unknown): RunReport | undefined {
     startedAt: typeof report.startedAt === 'string' ? report.startedAt : '',
     finishedAt: typeof report.finishedAt === 'string' ? report.finishedAt : '',
     inputMode: report.inputMode === 'manifest' ? 'manifest' : 'directory',
-    manifestSource: report.manifestSource,
+    manifestSource: typeof report.manifestSource === 'string' ? report.manifestSource : undefined,
     manifestSha256: typeof report.manifestSha256 === 'string' ? report.manifestSha256 : '',
+    dataset:
+      report.dataset &&
+      typeof report.dataset === 'object' &&
+      typeof report.dataset.source === 'string' &&
+      typeof report.dataset.revision === 'string'
+        ? {
+            source: report.dataset.source,
+            revision: report.dataset.revision,
+            labelsSha256:
+              typeof report.dataset.labelsSha256 === 'string'
+                ? report.dataset.labelsSha256
+                : undefined,
+          }
+        : undefined,
+    inputSetSha256: typeof report.inputSetSha256 === 'string' ? report.inputSetSha256 : '',
     inputDir: typeof report.inputDir === 'string' ? report.inputDir : '',
     outputDir: typeof report.outputDir === 'string' ? report.outputDir : '',
-    // Older reports have no manifest. Keep undefined so coverage says so.
+    // Older reports have no manifest. Keep an empty list so coverage says so.
     manifest: Array.isArray(report.manifest)
       ? report.manifest.filter((id): id is string => typeof id === 'string')
       : [],
@@ -313,6 +546,14 @@ export function parseRunReport(raw: unknown): RunReport | undefined {
               !!entry && typeof entry.documentId === 'string' && typeof entry.status === 'string',
           )
           .map((entry) => ({ ...entry }))
+      : [],
+    inputs: Array.isArray(report.inputs)
+      ? report.inputs
+          .filter(
+            (input): input is RunInputIdentity =>
+              !!input && typeof input.documentId === 'string' && typeof input.digestCheck === 'string',
+          )
+          .map((input) => ({ ...input }))
       : [],
     preflight: Array.isArray(report.preflight) ? report.preflight : [],
     documents: typeof report.documents === 'number' ? report.documents : 0,
@@ -423,6 +664,12 @@ function hashNote(file: { upstream?: UpstreamDigest } | undefined): ProvenanceHa
   return 'none';
 }
 
+function digestNote(check: DigestCheckStatus): ProvenanceHash['verifiedAgainst'] {
+  if (check === 'verified-against-upstream-digest') return 'upstream-digest';
+  if (check === 'matched-recorded-metadata') return 'recorded-local-hash';
+  return 'none';
+}
+
 function opaqueIds(ids: string[]): string[] {
   return [...new Set(ids.map((id) => opaqueDocumentId(id)))].sort();
 }
@@ -433,6 +680,7 @@ function shareableCoverage(run: RunScore): ShareableCoverage {
     authoritative: c.authoritative,
     endToEndAuthoritative: c.endToEndAuthoritative,
     manifestKnown: c.manifestKnown,
+    goldKnown: c.goldKnown,
     inputDocuments: c.inputDocuments,
     processed: c.processed,
     failed: c.failed,
@@ -464,10 +712,16 @@ function shareableCoverage(run: RunScore): ShareableCoverage {
 export interface BuildInput {
   repository: string;
   labelsVersion: string;
-  labels: { sha256: string; recorded: string | null; check: ScoreReport['dataset']['labelsCheck']; note: ProvenanceHash['verifiedAgainst'] };
+  labels: {
+    sha256: string;
+    recorded: string | null;
+    check: ScoreReport['dataset']['labelsCheck'];
+    note: ProvenanceHash['verifiedAgainst'];
+  };
+  metrics: ScoreReport['metrics'];
   dataset: DatasetInfo | undefined;
-  datasetManifest?: { manifest: DatasetManifest; sha256: string };
   runReport?: RunReport;
+  manifestReverified: boolean;
   outputs: { claimed: number; verified: number; missing: number; mismatched: number };
   provenanceProblems: string[];
   provenanceNotes: string[];
@@ -476,30 +730,37 @@ export interface BuildInput {
 
 export function buildScoreReport(run: RunScore, input: BuildInput): ScoreReport {
   const runInfo = input.runReport?.runInfo;
-  const manifest = input.runReport?.manifest ?? [];
+  const recordedInputs = input.runReport?.inputs ?? [];
 
-  const hashes: ProvenanceHash[] = [
-    {
+  const hashes: ProvenanceHash[] = [];
+  if (input.labels.sha256) {
+    hashes.push({
       what: 'labels',
       path: LABELS_FILE,
       algorithm: 'sha256',
       value: input.labels.sha256,
       verifiedAgainst: input.labels.note,
       matches: input.labels.check !== 'mismatch',
-    },
-  ];
-  const selected = input.datasetManifest?.manifest.documents ?? [];
-  for (const doc of selected) {
-    const file = fileFor(input.dataset, doc.path);
-    hashes.push({
-      what: 'input',
-      path: doc.path,
-      algorithm: 'sha256',
-      value: doc.sha256,
-      verifiedAgainst: file?.upstream?.verified ? 'upstream-digest' : 'recorded-local-hash',
-      matches: !file || file.sha256 === doc.sha256,
     });
   }
+  // Input entries name only an opaque id: a dataset path would carry the
+  // contract file name, so it stays in the local report.
+  for (const entry of recordedInputs) {
+    hashes.push({
+      what: 'input',
+      documentId: opaqueDocumentId(entry.documentId),
+      algorithm: 'sha256',
+      value: entry.sha256 ?? '',
+      verifiedAgainst: digestNote(entry.digestCheck),
+      matches: entry.sha256 !== undefined,
+    });
+  }
+
+  const datasetSource = input.dataset?.source ?? input.runReport?.dataset?.source ?? 'unknown';
+  const datasetRevision =
+    input.dataset?.revision ?? input.runReport?.dataset?.revision ?? 'unknown';
+  const manifestSelected =
+    input.runReport?.dataset !== undefined ? recordedInputs.length : 0;
 
   return {
     schemaVersion: REPORT_SCHEMA_VERSION_SCORE,
@@ -511,6 +772,7 @@ export function buildScoreReport(run: RunScore, input: BuildInput): ScoreReport 
       unit: 'one CUAD answer span (no offset comparison) vs one field value from a record',
       limitations: METRIC_LIMITATIONS,
     },
+    metrics: input.metrics,
     scoring: {
       version: SCORING_VERSION,
       normalization: NORMALIZATION_VERSION,
@@ -520,7 +782,7 @@ export function buildScoreReport(run: RunScore, input: BuildInput): ScoreReport 
       aggregation: 'micro: counts summed over documents, then ratios',
       macroRule: 'mean F1 over fields with a gold span or a prediction',
       endToEndRule:
-        'exact text scoring over the authoritative manifest; gold spans of documents with no score count as false negatives',
+        'exact text scoring over the authoritative input set; gold spans of documents with no score, including failed and rejected inputs, count as false negatives',
       offsetRule:
         'gold spans stay separate, including identical text at two offsets; predictions carry no offsets, so no offset-level comparison is made',
     },
@@ -529,14 +791,14 @@ export function buildScoreReport(run: RunScore, input: BuildInput): ScoreReport 
       legacy: !run.coverage.authoritative,
       manifestKnown: run.coverage.manifestKnown,
       inputMode: input.runReport?.inputMode ?? 'unknown',
-      manifestSource: input.runReport?.manifestSource,
       note: run.coverage.authoritative ? MODE.authoritative : MODE.legacy,
     },
     run: {
       runId: input.runReport?.runId || null,
       manifestKnown: run.coverage.manifestKnown,
-      manifestSha256: manifest.length > 0 ? manifestSha256(manifest) : '',
-      manifestOpaque: opaqueIds(manifest),
+      manifestSha256: input.runReport?.manifestSha256 ?? '',
+      inputSetSha256: input.runReport?.inputSetSha256 ?? '',
+      manifestOpaque: opaqueIds(recordedInputs.map((entry) => entry.documentId)),
       model: runInfo?.model ?? 'unknown',
       provider: runInfo?.provider ?? 'unknown',
       promptHash: runInfo?.promptHash ?? PROMPT_HASH,
@@ -545,24 +807,26 @@ export function buildScoreReport(run: RunScore, input: BuildInput): ScoreReport 
       startedAt: input.runReport?.startedAt || undefined,
     },
     dataset: {
-      source: input.dataset?.source ?? 'unknown',
-      revision: input.dataset?.revision ?? 'unknown',
+      source: datasetSource,
+      revision: datasetRevision,
       labelsPath: LABELS_FILE,
       labelsVersion: input.labelsVersion,
       labelsSha256: input.labels.sha256,
       recordedLabelsSha256: input.labels.recorded,
       labelsCheck: input.labels.check,
       filesRecorded: input.dataset?.files.length ?? 0,
-      manifest: input.datasetManifest
-        ? {
-            path: 'data/manifest.json',
-            sha256: input.datasetManifest.sha256,
-            selected: input.datasetManifest.manifest.documents.length,
-          }
-        : undefined,
+      manifest:
+        input.runReport?.dataset !== undefined && input.runReport.inputMode === 'manifest'
+          ? {
+              path: MANIFEST_LOGICAL_PATH,
+              sha256: input.runReport.manifestSha256,
+              selected: manifestSelected,
+            }
+          : undefined,
     },
     provenance: {
       valid: input.provenanceProblems.length === 0 && input.labels.check !== 'mismatch',
+      manifestReverified: input.manifestReverified,
       problems: input.provenanceProblems,
       notes: input.provenanceNotes,
       hashes,
@@ -618,37 +882,144 @@ export function buildScoreReport(run: RunScore, input: BuildInput): ScoreReport 
   };
 }
 
+/**
+ * Compare the manifest supplied at scoring time with the one the run recorded.
+ * Every problem uses an opaque id or an index: no local path, no filename.
+ */
+export function compareManifestBinding(
+  input: {
+    manifest: DatasetManifest;
+    reported: RunReport;
+    datasetInfo: DatasetInfo | undefined;
+  },
+): string[] {
+  const problems: string[] = [];
+  const { manifest, reported, datasetInfo } = input;
+
+  if (manifest.count !== manifest.documents.length) {
+    problems.push('the supplied manifest count does not match its document list');
+  }
+  const reportedDataset = reported.dataset;
+  if (reportedDataset) {
+    if (manifest.source !== reportedDataset.source) {
+      problems.push('the supplied manifest source does not match the run report');
+    }
+    if (manifest.revision !== reportedDataset.revision) {
+      problems.push('the supplied manifest revision does not match the run report');
+    }
+    if ((manifest.labels?.sha256 ?? '') !== (reportedDataset.labelsSha256 ?? '')) {
+      problems.push('the supplied manifest labels hash does not match the run report');
+    }
+  }
+  if (datasetInfo && reported.dataset) {
+    if (datasetInfo.revision !== reported.dataset.revision) {
+      problems.push('dataset.json revision does not match the run report');
+    }
+    if (datasetInfo.source !== reported.dataset.source) {
+      problems.push('dataset.json source does not match the run report');
+    }
+  }
+
+  const byPath = new Map(manifest.documents.map((doc) => [doc.path, doc] as const));
+  if (byPath.size !== manifest.documents.length) {
+    problems.push('the supplied manifest repeats a dataset path');
+  }
+  const reportedPaths = new Map(
+    reported.inputs
+      .filter((entry) => entry.datasetPath !== undefined)
+      .map((entry) => [entry.datasetPath!, entry] as const),
+  );
+  if (reportedPaths.size !== reported.inputs.filter((entry) => entry.datasetPath !== undefined).length) {
+    problems.push('the run report repeats a dataset path');
+  }
+  if (manifest.documents.length !== reported.inputs.length) {
+    problems.push('the supplied manifest selects a different number of documents than the run report');
+  }
+  for (const doc of manifest.documents) {
+    const recorded = reportedPaths.get(doc.path);
+    if (!recorded) {
+      problems.push('the supplied manifest selects a document the run did not record');
+      continue;
+    }
+    if (recorded.bytes !== doc.bytes || recorded.sha256 !== doc.sha256) {
+      problems.push(
+        `input ${opaqueDocumentId(recorded.documentId)}: manifest byte count or hash changed`,
+      );
+    }
+    if (recorded.file !== doc.file) {
+      problems.push(`input ${opaqueDocumentId(recorded.documentId)}: manifest file name changed`);
+    }
+    const card = fileFor(datasetInfo, doc.path);
+    if (datasetInfo) {
+      if (!card) problems.push(`input ${opaqueDocumentId(recorded.documentId)}: not in dataset.json`);
+      else if (card.sha256 !== doc.sha256 || card.bytes !== doc.bytes) {
+        problems.push(
+          `input ${opaqueDocumentId(recorded.documentId)}: manifest hash does not match dataset.json`,
+        );
+      }
+    }
+  }
+  for (const entry of reported.inputs) {
+    if (entry.datasetPath !== undefined && !byPath.has(entry.datasetPath)) {
+      problems.push('the run recorded a document the supplied manifest does not select');
+    }
+  }
+  if (!reportedPaths.size && reported.inputs.length > 0) {
+    problems.push('the run report records no dataset paths for its inputs');
+  }
+  return problems;
+}
+
 /** Load the records, score them, and build both report forms. */
 export async function evaluateRun(options: EvaluateOptions): Promise<Evaluation> {
-  const labelsRead = await readAndHash(options.labelsPath).catch((error: Error) => {
-    throw new Error(`labels file: ${error.message}`);
-  });
-  let labels: CuadLabels;
-  try {
-    labels = parseLabels(JSON.parse(labelsRead.bytes.toString('utf8')));
-  } catch (error) {
-    throw new Error(
-      `${options.labelsPath} is not a CUAD label file: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
+  // The run report and its records first: they decide whether a run exists at
+  // all, independent of whether the labels can be read.
+  const { report: runReport, problems: reportProblems } = await readRunReport(options.recordsDir);
+  const records = await readRecords(options.recordsDir);
 
   const datasetInfoPath =
     options.datasetInfoPath ?? join(dirname(options.labelsPath), 'dataset.json');
   const datasetInfo = await readDatasetInfo(datasetInfoPath);
   const recordedLabels = checksumFor(datasetInfo, LABELS_FILE) ?? null;
-  const labelsCheck: ScoreReport['dataset']['labelsCheck'] = !recordedLabels
-    ? 'not-recorded'
-    : recordedLabels === labelsRead.sha256
-      ? 'verified'
-      : 'mismatch';
-  if (labelsCheck === 'mismatch' && !options.allowProvenanceMismatch) {
-    throw new Error(
-      `labels checksum mismatch: dataset.json records ${recordedLabels}, the file hashes to ${labelsRead.sha256}. Refusing to score; run npm run fetch:data again.`,
-    );
+
+  let labels: CuadLabels | undefined;
+  let labelsRead: { bytes: Buffer; sha256: string } | undefined;
+  let goldAnnotations: ScoreReport['metrics']['goldAnnotations'] = 'missing';
+  let metricsReason: string | undefined;
+
+  try {
+    labelsRead = await readAndHash(options.labelsPath);
+  } catch {
+    metricsReason = 'the CUAD labels file could not be read, so no gold span is known';
+  }
+  if (labelsRead) {
+    try {
+      labels = parseLabels(JSON.parse(labelsRead.bytes.toString('utf8')));
+      goldAnnotations = 'read';
+    } catch {
+      goldAnnotations = 'invalid';
+      metricsReason = 'the CUAD labels file could not be parsed, so no gold span is known';
+    }
   }
 
-  const { report: runReport, problems: reportProblems } = await readRunReport(options.recordsDir);
-  const records = await readRecords(options.recordsDir);
+  let labelsCheck: ScoreReport['dataset']['labelsCheck'] = 'unavailable';
+  if (labelsRead) {
+    labelsCheck = !recordedLabels
+      ? 'not-recorded'
+      : recordedLabels === labelsRead.sha256
+        ? 'verified'
+        : 'mismatch';
+    if (labelsCheck === 'mismatch') {
+      if (!options.allowProvenanceMismatch) {
+        throw new Error(
+          `labels checksum mismatch: dataset.json records ${recordedLabels}, the file hashes to ${labelsRead.sha256}. Refusing to score; run npm run fetch:data again.`,
+        );
+      }
+      goldAnnotations = 'invalid';
+      labels = undefined;
+      metricsReason = 'the labels file does not match its recorded hash';
+    }
+  }
 
   let authoritative = false;
   let verification: OutputVerification = { verified: [], missing: [], mismatched: [] };
@@ -660,7 +1031,8 @@ export async function evaluateRun(options: EvaluateOptions): Promise<Evaluation>
   if (!authoritative) {
     if (records.length === 0) {
       throw new Error(
-        `No valid run report and no records in ${options.recordsDir}. Run the pipeline first.`,
+        `No valid run report and no records in ${options.recordsDir}. ` +
+          `Run report problems: ${reportProblems.join('; ') || 'unknown problem'}.`,
       );
     }
     if (!options.legacy) {
@@ -670,9 +1042,118 @@ export async function evaluateRun(options: EvaluateOptions): Promise<Evaluation>
           'Pass --legacy to score them as non-authoritative exploratory input.',
       );
     }
+    if (!labels) {
+      throw new Error(
+        `${metricsReason ?? 'the labels are unavailable'}. Nothing can be scored, not even in legacy mode.`,
+      );
+    }
+    if (options.manifestPath) {
+      throw new Error(
+        'no valid run report, so a dataset manifest cannot be attached to these records',
+      );
+    }
   }
 
-  const run = scoreRun(records, labels, {
+  const provenanceProblems: string[] = [];
+  const provenanceNotes: string[] = [];
+  const localProblems: string[] = [];
+  let manifestReverified = false;
+
+  if (authoritative && runReport) {
+    if (runReport.inputMode === 'directory') {
+      if (options.manifestPath) {
+        throw new Error(
+          'this run used directory mode, so a dataset manifest must not be attached to it',
+        );
+      }
+      provenanceNotes.push(
+        'no dataset manifest was used; the run report records each input identity (document id, byte count, SHA-256)',
+      );
+    } else {
+      if (options.manifestPath) {
+        const supplied = await readDatasetManifestBytes(options.manifestPath);
+        if (!supplied) {
+          throw new Error('the supplied dataset manifest is missing or unreadable');
+        }
+        if (supplied.sha256 !== runReport.manifestSha256) {
+          throw new Error(
+            'the supplied dataset manifest is not the manifest this run used (byte hash mismatch)',
+          );
+        }
+        const problems = compareManifestBinding({
+          manifest: supplied.manifest,
+          reported: runReport,
+          datasetInfo,
+        });
+        if (problems.length > 0) {
+          throw new Error(`run provenance does not match the supplied manifest: ${problems.join('; ')}`);
+        }
+        const rawDir = options.rawDir ?? join(dirname(options.manifestPath), 'raw');
+        for (const entry of runReport.inputs) {
+          if (!entry.file || entry.bytes === undefined || entry.sha256 === undefined) {
+            throw new Error(
+              `run report has no recorded identity for ${opaqueDocumentId(entry.documentId)}`,
+            );
+          }
+          const local = await readAndHash(join(rawDir, entry.file)).catch(() => undefined);
+          if (!local) {
+            localProblems.push(`input ${entry.documentId}: selected file is missing from ${rawDir}`);
+            provenanceProblems.push(
+              `input ${opaqueDocumentId(entry.documentId)}: selected file is missing locally`,
+            );
+            continue;
+          }
+          if (local.bytes.length !== entry.bytes || local.sha256 !== entry.sha256) {
+            localProblems.push(`input ${entry.documentId}: local bytes changed after the run`);
+            provenanceProblems.push(
+              `input ${opaqueDocumentId(entry.documentId)}: local bytes changed after the run`,
+            );
+          }
+        }
+        if (provenanceProblems.length > 0) {
+          // A changed input invalidates the run: stop instead of scoring a report
+          // whose provenance does not hold.
+          throw new Error(
+            `run provenance does not match: ${provenanceProblems.join('; ')}`,
+          );
+        }
+        manifestReverified = true;
+      } else {
+        provenanceNotes.push(
+          'the original dataset manifest bytes were not supplied, so the exact manifest hash is not independently re-verified; input identities and hashes come from the run report',
+        );
+      }
+      if (runReport.dataset?.labelsSha256 && labelsRead && labelsRead.sha256 !== runReport.dataset.labelsSha256) {
+        provenanceProblems.push('the labels file does not match the labels hash the run recorded');
+        localProblems.push('the labels file does not match the labels hash the run recorded');
+      }
+    }
+
+    if (verification.missing.length > 0 || verification.mismatched.length > 0) {
+      provenanceProblems.push(
+        `${verification.missing.length} claimed record(s) are missing and ${verification.mismatched.length} do not match the run report`,
+      );
+      localProblems.push(
+        `missing records: ${verification.missing.join(', ') || 'none'}; mismatched records: ${verification.mismatched.join(', ') || 'none'}`,
+      );
+    }
+  }
+
+  if (!authoritative) {
+    provenanceProblems.push('no usable run report; results are legacy and not authoritative');
+    provenanceNotes.push('records on disk were scored without a validated run report');
+  }
+  if (labelsCheck === 'not-recorded') {
+    provenanceNotes.push(
+      'no recorded labels hash; the shown SHA-256 is an identity hash of the local bytes only',
+    );
+  }
+  if (goldAnnotations !== 'read') {
+    provenanceNotes.push(metricsReason ?? 'the gold annotations are unavailable');
+  }
+
+  const scoreLabels: CuadLabels = labels ?? { version: 'unavailable', documents: [] };
+  const run = scoreRun(records, scoreLabels, {
     manifest: authoritative ? runReport?.manifest : undefined,
     failures: authoritative ? runReport?.failures : undefined,
     statuses: authoritative ? runReport?.statuses : undefined,
@@ -680,64 +1161,43 @@ export async function evaluateRun(options: EvaluateOptions): Promise<Evaluation>
     recordFiles: records.map((record) => record.documentId),
     mismatchedRecords: authoritative ? verification.mismatched : [],
     authoritative,
+    goldKnown: labels !== undefined,
   });
 
-  const provenanceProblems: string[] = [];
-  let datasetManifest: { manifest: DatasetManifest; sha256: string } | undefined;
-  if (options.manifestPath) {
-    const manifestRead = await readAndHash(options.manifestPath).catch(() => undefined);
-    const parsed = manifestRead ? parseDatasetManifest(JSON.parse(manifestRead.bytes.toString('utf8'))) : undefined;
-    if (!manifestRead || !parsed) {
-      provenanceProblems.push('dataset manifest is missing or unreadable');
-    } else {
-      datasetManifest = { manifest: parsed, sha256: manifestRead.sha256 };
-      if (datasetInfo && parsed.revision !== datasetInfo.revision) {
-        provenanceProblems.push('dataset manifest revision does not match dataset.json');
-      }
-      const rawDir = options.rawDir ?? join(dirname(options.manifestPath), 'raw');
-      for (const doc of parsed.documents) {
-        const local = await readAndHash(join(rawDir, doc.file)).catch(() => undefined);
-        if (!local) provenanceProblems.push(`${doc.path}: selected input file is missing locally`);
-        else if (local.sha256 !== doc.sha256) {
-          provenanceProblems.push(`${doc.path}: local input bytes do not match the manifest`);
-        }
-        const file = fileFor(datasetInfo, doc.path);
-        if (!file) provenanceProblems.push(`${doc.path}: not in dataset.json`);
-        else if (file.sha256 !== doc.sha256) {
-          provenanceProblems.push(`${doc.path}: manifest hash does not match dataset.json`);
-        }
-      }
-    }
-  }
-  if (runReport && authoritative && (verification.missing.length > 0 || verification.mismatched.length > 0)) {
-    provenanceProblems.push('some claimed records are missing or do not match the run report');
-  }
-  if (runReport && !authoritative) {
-    provenanceProblems.push('no usable run report; results are legacy and not authoritative');
-  }
-  const provenanceNotes: string[] = [];
-  if (labelsCheck === 'not-recorded') {
-    provenanceNotes.push(
-      'no recorded labels hash; the shown SHA-256 is an identity hash of the local bytes only',
-    );
-  }
-  if (!options.manifestPath) {
-    provenanceNotes.push('no dataset manifest supplied; only the run report ties the inputs to this run');
+  // No annotations: report no numbers at all, and say why. Never zero silently.
+  if (!labels) {
+    run.documents = [];
+    run.fields = [];
+    run.overlapFields = [];
+    run.macro = { exactF1: 0, overlapF1: 0 };
+    run.endToEnd = { fields: [], macroF1: 0, authoritative: false };
+    run.taxonomy = {
+      version: 'unavailable',
+      mapped: [],
+      review: [],
+      unsupported: [],
+      unknown: [],
+    };
   }
 
   const generatedAt = (options.now?.() ?? new Date()).toISOString();
   const report = buildScoreReport(run, {
     repository: options.repository ?? 'unknown',
-    labelsVersion: labels.version,
+    labelsVersion: labels?.version ?? 'unavailable',
     labels: {
-      sha256: labelsRead.sha256,
+      sha256: labelsRead?.sha256 ?? '',
       recorded: recordedLabels,
       check: labelsCheck,
-      note: hashNote(fileFor(datasetInfo, LABELS_FILE)),
+      note: labelsCheck === 'unavailable' ? 'none' : hashNote(fileFor(datasetInfo, LABELS_FILE)),
+    },
+    metrics: {
+      available: labels !== undefined,
+      goldAnnotations,
+      ...(metricsReason ? { reason: metricsReason } : {}),
     },
     dataset: datasetInfo,
-    datasetManifest,
     runReport: authoritative ? runReport : undefined,
+    manifestReverified,
     outputs: {
       claimed: runReport?.outputs.length ?? 0,
       verified: verification.verified.length,
@@ -752,19 +1212,24 @@ export async function evaluateRun(options: EvaluateOptions): Promise<Evaluation>
   const local: LocalScoreReport = {
     schemaVersion: REPORT_SCHEMA_VERSION_SCORE,
     generatedAt,
-    runId: runReport?.runId ?? null,
+    runId: authoritative ? (runReport?.runId ?? null) : null,
     manifest: authoritative ? (runReport?.manifest ?? []) : records.map((r) => r.documentId).sort(),
+    inputs: authoritative ? (runReport?.inputs ?? []) : [],
+    manifestPath: runReport?.manifestSource,
     documents: run.documents.map((doc) => ({ documentId: doc.documentId, goldTitle: doc.goldTitle })),
     failures: (runReport?.failures ?? []).map((failure) => ({
       documentId: failure.documentId,
       error: failure.error,
       message: failure.message,
     })),
+    runProblems: reportProblems,
     promptIds: runReport?.promptIds ?? {},
     notes: [
-      'Local only. Holds real document ids and exception messages. Do not share.',
+      'Local only. Holds real document ids, local paths and exception messages. Do not share.',
       ...provenanceProblems,
+      ...localProblems,
       ...provenanceNotes,
+      ...(labelsCheck === 'unavailable' ? [metricsReason ?? 'the labels are unavailable'].filter((line): line is string => !!line) : []),
     ],
   };
 
@@ -779,6 +1244,10 @@ export function formatEvaluation(run: RunScore): string {
       ? 'mode: authoritative run report'
       : 'mode: legacy, records only (not authoritative)',
   );
+  if (!run.coverage.goldKnown) {
+    lines.push('metrics: unavailable (the gold annotations could not be read or validated)');
+    return lines.join('\n');
+  }
   const total = run.fields.find((field) => field.field === 'ALL');
   lines.push(
     total
@@ -793,8 +1262,8 @@ export function formatEvaluation(run: RunScore): string {
     lines.push(
       `end-to-end exact: ${endToEnd.tp} tp, ${endToEnd.fp} fp, ${endToEnd.fn} fn` +
         (run.endToEnd.authoritative
-          ? ' (gold spans of unscored manifest documents add false negatives)'
-          : ' (legacy: not authoritative)'),
+          ? ' (gold spans of unscored inputs add false negatives)'
+          : ' (legacy or labels unavailable: not authoritative)'),
     );
   }
   return lines.join('\n');

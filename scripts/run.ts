@@ -15,8 +15,9 @@ import { join } from 'node:path';
 import { createTesseractOcr } from '../src/pdfToPages';
 import { GeminiExtractor, PROMPT_HASH } from '../src/geminiExtractor';
 import { runPipeline } from '../src/runPipeline';
-import { selectDatasetInputs } from '../src/cuadManifest';
-import { readAndHash, readDatasetInfo } from '../src/provenance';
+import type { RunManifestBinding } from '../src/runPipeline';
+import { readDatasetManifestBytes, selectDatasetInputs } from '../src/cuadManifest';
+import { readDatasetInfo } from '../src/provenance';
 
 const apiKey = process.env.GEMINI_API_KEY;
 if (!apiKey) {
@@ -32,23 +33,30 @@ const model = process.env.GEMINI_MODEL ?? 'gemini-3.8-flash';
 
 let inputs: string[] | undefined;
 let manifestSource: string | undefined;
+let manifest: RunManifestBinding | undefined;
 
 if (manifestPath) {
-  const manifestRead = await readAndHash(manifestPath);
+  // One read: the same bytes are hashed and parsed, so the run report names the
+  // exact manifest that selected these inputs.
+  const supplied = await readDatasetManifestBytes(manifestPath);
+  if (!supplied) {
+    console.error(`${manifestPath} is missing or is not a dataset manifest. Nothing was sent.`);
+    process.exit(1);
+  }
   const datasetInfo = await readDatasetInfo(join('data', 'labels', 'dataset.json'));
   const rawFiles = await readdir(inputDir).catch(() => [] as string[]);
   const selected = await selectDatasetInputs({
-    manifestPath,
+    manifest: supplied.manifest,
     rawDir: inputDir,
     rawFiles,
     datasetInfo,
     labelsPath,
-    manifestSha256: manifestRead.sha256,
+    manifestSha256: supplied.sha256,
   });
 
   console.log(
-    `input mode: manifest ${manifestPath} at revision ${selected.revision ?? 'unknown'} ` +
-      `(${selected.selected.length}/${selected.problems.length === 0 ? selected.selected.length : rawFiles.length} files selected)`,
+    `input mode: manifest at revision ${supplied.manifest.revision} ` +
+      `(${selected.selected.length} of ${supplied.manifest.documents.length} files selected)`,
   );
   if (selected.unlisted.length > 0) {
     console.log(`${selected.unlisted.length} local PDFs are not in the manifest and will not run`);
@@ -61,6 +69,19 @@ if (manifestPath) {
   }
   inputs = selected.inputs;
   manifestSource = manifestPath;
+  manifest = {
+    sha256: supplied.sha256,
+    source: supplied.manifest.source,
+    revision: supplied.manifest.revision,
+    labelsSha256: supplied.manifest.labels?.sha256,
+    documents: selected.selected.map((entry) => ({
+      datasetPath: entry.datasetPath,
+      file: entry.file,
+      bytes: entry.bytes,
+      sha256: entry.sha256,
+      digestCheck: entry.digestCheck,
+    })),
+  };
 } else {
   console.log('input mode: directory (no dataset manifest supplied)');
 }
@@ -76,6 +97,7 @@ const { records, failures } = await runPipeline({
   ocr,
   timeoutMs: 120_000,
   inputs,
+  manifest,
   manifestSource,
   runInfo: {
     provider: 'gemini',
