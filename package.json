@@ -12,7 +12,8 @@
     "typecheck": "tsc --noEmit",
     "fetch:data": "node scripts/fetch-cuad.mjs",
     "fixtures": "node scripts/make-fixtures.mjs",
-    "eval": "tsx scripts/eval-gemini.ts"
+    "eval": "tsx scripts/eval-gemini.ts",
+    "pipeline": "tsx scripts/run.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

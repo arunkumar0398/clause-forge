@@ -60,6 +60,21 @@ line. `GEMINI_MODEL` sets the model; the default is `gemini-2.5-flash`. The
 script prints one record per contract and keeps going when one document fails.
 It needs the CUAD PDFs from `npm run fetch:data`.
 
+## Run the pipeline over a folder
+
+To turn a folder of PDFs into JSON records:
+
+```
+GEMINI_API_KEY=... npm run pipeline -- data/raw out/records
+```
+
+The first path is the input folder. The second is where the records go; the
+folder is created when missing. Each contract gives one file named after the
+PDF, for example `clean.json`. A document that fails is printed and skipped, so
+the other documents still get records, and the command exits with an error.
+
+The output folder `out/` is in `.gitignore`.
+
 ## Test fixtures
 
 The five PDFs in `data/fixtures` are in the repo:

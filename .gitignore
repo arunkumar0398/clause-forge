@@ -4,4 +4,5 @@ data/labels/
 data/models/
 eng.traineddata
 runs/
+out/
 .env
