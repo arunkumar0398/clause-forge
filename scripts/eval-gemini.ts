@@ -22,7 +22,7 @@ if (!apiKey) {
 
 const folder = process.argv[2] ?? 'data/raw';
 const limit = Number(process.argv[3] ?? 3);
-const model = process.env.GEMINI_MODEL ?? 'gemini-2.5-flash';
+const model = process.env.GEMINI_MODEL ?? 'gemini-3.8-flash';
 
 const extractor = new GeminiExtractor({ apiKey, model, timeoutMs: 120_000 });
 const ocr = createTesseractOcr();

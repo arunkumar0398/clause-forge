@@ -13,7 +13,7 @@ const PROMPT = [
 export interface GeminiExtractorOptions {
   /** Read from GEMINI_API_KEY by the eval script, never by a test. */
   apiKey: string;
-  /** Default gemini-2.5-flash. Override with GEMINI_MODEL. */
+  /** Default gemini-3.8-flash. Override with GEMINI_MODEL. */
   model?: string;
   baseUrl?: string;
   /** Web fetch by default. A test would pass a fake here, but tests never use this class. */
@@ -26,7 +26,7 @@ interface GeminiResponse {
   candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
 }
 
-const DEFAULT_MODEL = 'gemini-2.5-flash';
+const DEFAULT_MODEL = 'gemini-3.8-flash';
 const DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 const DEFAULT_RETRY_MS = 1000;
 

@@ -56,7 +56,7 @@ GEMINI_API_KEY=... npm run eval -- data/raw 3
 
 `scripts/eval-gemini.ts` is the only caller of Gemini. It reads the key from
 `GEMINI_API_KEY` and takes the folder and the contract count from the command
-line. `GEMINI_MODEL` sets the model; the default is `gemini-2.5-flash`. The
+line. `GEMINI_MODEL` sets the model; the default is `gemini-3.8-flash`. The
 script prints one record per contract and keeps going when one document fails.
 It needs the CUAD PDFs from `npm run fetch:data`.
 
