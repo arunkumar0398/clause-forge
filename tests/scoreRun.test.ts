@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { parseLabels } from '../src/loadLabels';
-import { documentKey, formatRunScore, goldClauses, scoreRun } from '../src/scoreRun';
+import { documentKey, formatRunScore, goldSpans, scoreRun } from '../src/scoreRun';
 import type { DocumentRecord } from '../src/types';
 
 function labelsFor(docs: Array<{ title: string; clauses: Record<string, string[]> }>) {
@@ -32,110 +32,209 @@ describe('documentKey', () => {
     const title = 'Union Dental Holdings, Inc._20050204_8-KA_EX-10_3345577_EX-10_Affiliate Agreement';
     expect(documentKey(pdf)).toBe(documentKey(title));
   });
-
-  it('ignores case and punctuation', () => {
-    expect(documentKey('Clean.PDF')).toBe('clean');
-  });
 });
 
-describe('goldClauses', () => {
-  it('maps CUAD clause names to clause types and joins the spans', () => {
+describe('goldSpans', () => {
+  it('keeps each CUAD answer span separate', () => {
     const labels = labelsFor([
-      { title: 'a', clauses: { Parties: ['Acme Corporation', 'Northwind Traders LLC'], 'Governing Law': ['New York'] } },
+      { title: 'a', clauses: { Parties: ['Acme Corporation', 'Northwind Traders LLC'] } },
     ]);
-    expect(goldClauses(labels.documents[0]!)).toEqual({
-      parties: 'Acme Corporation ; Northwind Traders LLC',
-      governing_law: 'New York',
-    });
+    expect(goldSpans(labels.documents[0]!).parties).toEqual([
+      'Acme Corporation',
+      'Northwind Traders LLC',
+    ]);
   });
 
-  it('ignores clauses outside the six types', () => {
-    const labels = labelsFor([{ title: 'a', clauses: { 'Termination For Convenience': ['30 days'] } }]);
-    expect(goldClauses(labels.documents[0]!)).toEqual({});
+  it('ignores categories that are not mapped to a product field', () => {
+    const labels = labelsFor([
+      { title: 'a', clauses: { 'Agreement Date': ['1 May 2021'], 'Renewal Term': ['one year'] } },
+    ]);
+    expect(goldSpans(labels.documents[0]!)).toEqual({});
   });
 });
 
 describe('scoreRun', () => {
-  it('scores a record against the label with the same document key', () => {
+  it('scores each gold span and does not join them', () => {
     const labels = labelsFor([
-      { title: 'clean', clauses: { Parties: ['Acme Corporation', 'Northwind Traders LLC'], 'Governing Law': ['New York'] } },
+      { title: 'a', clauses: { Parties: ['Acme Corporation', 'Northwind Traders LLC'] } },
+    ]);
+    const run = scoreRun([record('a', { parties: 'Acme Corporation' })], labels);
+
+    const parties = run.fields.find((entry) => entry.field === 'parties')!;
+    expect(parties).toMatchObject({ tp: 1, fp: 0, fn: 1, goldSpans: 2, predictions: 1 });
+    expect(parties.recall).toBe(0.5);
+  });
+
+  it('counts a joined answer as one prediction and two misses', () => {
+    const labels = labelsFor([
+      { title: 'a', clauses: { Parties: ['Acme Corporation', 'Northwind Traders LLC'] } },
     ]);
     const run = scoreRun(
-      [record('clean', { parties: 'Acme Corporation, Northwind Traders LLC', governing_law: 'State of New York' })],
+      [record('a', { parties: 'Acme Corporation, Northwind Traders LLC' })],
       labels,
     );
+    expect(run.fields[0]).toMatchObject({ tp: 0, fp: 1, fn: 2 });
+  });
 
-    expect(run.unmatched).toEqual([]);
-    expect(run.documents).toHaveLength(1);
-    expect(run.fields.map((field) => field.field)).toEqual(['parties', 'governing_law', 'ALL']);
-    expect(run.fields[0]!.precision).toBe(1);
-    expect(run.fields[1]!.recall).toBe(1);
+  it('does not score a field CUAD cannot benchmark', () => {
+    const labels = labelsFor([{ title: 'a', clauses: { Parties: ['Acme'] } }]);
+    const run = scoreRun([record('a', { parties: 'Acme', term: 'two years' })], labels);
+
+    expect(run.fields.map((entry) => entry.field)).toEqual(['parties', 'ALL']);
+    expect(run.unsupportedProductFields.map((entry) => entry.field)).toContain('term');
   });
 
   it('lists a record with no label as unmatched and does not score it', () => {
-    const labels = labelsFor([{ title: 'clean', clauses: { Parties: ['Acme'] } }]);
+    const labels = labelsFor([{ title: 'a', clauses: { Parties: ['Acme'] } }]);
     const run = scoreRun([record('unknown', { parties: 'Acme' })], labels);
 
     expect(run.documents).toEqual([]);
-    expect(run.unmatched).toEqual(['unknown']);
+    expect(run.coverage.unmatchedIdentities).toEqual(['unknown']);
     expect(run.fields).toEqual([]);
   });
 
-  it('adds the field counts across documents before it makes the totals', () => {
+  it('counts missing outputs and failures against the manifest', () => {
+    const labels = labelsFor([{ title: 'a', clauses: { Parties: ['Acme'] } }]);
+    const run = scoreRun([record('a', { parties: 'Acme' })], labels, {
+      manifest: ['a', 'b', 'c'],
+      failures: [{ documentId: 'c', error: 'Timeout', message: 'slow' }],
+    });
+
+    expect(run.coverage).toMatchObject({
+      manifestKnown: true,
+      inputDocuments: 3,
+      processed: 1,
+      failed: 1,
+      missingOutputs: ['b'],
+      scoredDocuments: 1,
+    });
+  });
+
+  it('keeps a stale record out of the score', () => {
+    const labels = labelsFor([{ title: 'a', clauses: { Parties: ['Acme'] } }]);
+    const run = scoreRun(
+      [record('a', { parties: 'Acme' }), record('old', { parties: 'Wrong' })],
+      labels,
+      { manifest: ['a'] },
+    );
+
+    expect(run.coverage.staleRecords).toEqual(['old']);
+    expect(run.coverage.processed).toBe(1);
+    expect(run.fields[0]!.tp).toBe(1);
+    expect(run.documents.map((doc) => doc.documentId)).toEqual(['a']);
+  });
+
+  it('marks records with the same key unscorable instead of overwriting one', () => {
+    const labels = labelsFor([{ title: 'Acme Corp', clauses: { Parties: ['Acme'] } }]);
+    const run = scoreRun(
+      [record('Acme Corp', { parties: 'Acme' }), record('Acme_Corp', { parties: 'Acme' })],
+      labels,
+      { manifest: ['Acme Corp', 'Acme_Corp'] },
+    );
+
+    expect(run.coverage.duplicateRecordKeys).toEqual([
+      { key: 'acmecorp', documentIds: ['Acme Corp', 'Acme_Corp'] },
+    ]);
+    expect(run.coverage.unscorable).toHaveLength(2);
+    expect(run.coverage.matchedIdentities).toBe(0);
+    expect(run.fields).toEqual([]);
+  });
+
+  it('marks a record unscorable when two labels share its key', () => {
+    const labels = labelsFor([
+      { title: 'Acme Corp', clauses: { Parties: ['Acme'] } },
+      { title: 'Acme_Corp', clauses: { Parties: ['Other'] } },
+    ]);
+    const run = scoreRun([record('Acme Corp', { parties: 'Acme' })], labels, {
+      manifest: ['Acme Corp'],
+    });
+
+    expect(run.coverage.duplicateGoldKeys).toHaveLength(1);
+    expect(run.coverage.unscorable).toEqual([
+      { documentId: 'Acme Corp', reason: 'ambiguous-gold-key' },
+    ]);
+    expect(run.fields).toEqual([]);
+  });
+
+  it('adds the gold spans of an unscored document to the end-to-end score', () => {
+    const labels = labelsFor([
+      { title: 'a', clauses: { Parties: ['Acme'] } },
+      { title: 'b', clauses: { Parties: ['Northwind', 'Contoso'] } },
+    ]);
+    const run = scoreRun([record('a', { parties: 'Acme' })], labels, {
+      manifest: ['a', 'b'],
+      failures: [{ documentId: 'b', error: 'Timeout' }],
+    });
+
+    expect(run.fields[0]).toMatchObject({ tp: 1, fn: 0 });
+    expect(run.endToEnd.fields[0]).toMatchObject({ tp: 1, fp: 0, fn: 2 });
+    expect(run.endToEnd.fields[0]!.recall).toBeCloseTo(1 / 3, 10);
+    expect(run.endToEnd.fields.at(-1)!.field).toBe('ALL');
+  });
+
+  it('reports label coverage per field over the scored documents', () => {
+    const labels = labelsFor([
+      { title: 'a', clauses: { Parties: ['Acme'], 'Governing Law': ['New York'] } },
+      { title: 'b', clauses: { Parties: ['Northwind'] } },
+    ]);
+    const run = scoreRun(
+      [record('a', { parties: 'Acme', governing_law: 'New York' }), record('b', { parties: 'Northwind' })],
+      labels,
+      { manifest: ['a', 'b'] },
+    );
+
+    const parties = run.coverage.labelCoverage.find((entry) => entry.field === 'parties')!;
+    const law = run.coverage.labelCoverage.find((entry) => entry.field === 'governing_law')!;
+    expect(parties).toMatchObject({ documentsWithLabel: 2, documentsScored: 2, coverage: 1 });
+    expect(law).toMatchObject({ documentsWithLabel: 1, documentsScored: 2, coverage: 0.5 });
+  });
+
+  it('keeps label coverage at or below 1 when a labelled document was not scored', () => {
     const labels = labelsFor([
       { title: 'a', clauses: { Parties: ['Acme'] } },
       { title: 'b', clauses: { Parties: ['Northwind'] } },
     ]);
-    const run = scoreRun(
-      [record('a', { parties: 'Acme' }), record('b', { parties: 'Acme' })],
-      labels,
-    );
+    const run = scoreRun([record('a', { parties: 'Acme' })], labels, {
+      manifest: ['a', 'b'],
+      failures: [{ documentId: 'b', error: 'CorruptFile' }],
+    });
 
-    const parties = run.fields.find((field) => field.field === 'parties')!;
-    expect(parties.matched).toBe(1);
-    expect(parties.extra).toBe(1);
-    expect(parties.missed).toBe(1);
-    expect(parties.recall).toBe(0.5);
-    expect(parties.precision).toBe(0.5);
+    const parties = run.coverage.labelCoverage.find((entry) => entry.field === 'parties')!;
+    expect(parties).toMatchObject({
+      documentsWithLabel: 1,
+      documentsScored: 1,
+      coverage: 1,
+      documentsWithLabelInManifest: 2,
+      manifestCoverage: 1,
+    });
   });
 
-  it('counts a wrong value as both missed and extra', () => {
-    const labels = labelsFor([{ title: 'a', clauses: { 'Governing Law': ['New York'] } }]);
-    const run = scoreRun([record('a', { governing_law: 'Delaware' })], labels);
+  it('keeps unsupported and unknown CUAD categories visible', () => {
+    const labels = labelsFor([
+      { title: 'a', clauses: { Parties: ['Acme'], 'Weird Clause': ['x'], 'Agreement Date': ['1 May'] } },
+    ]);
+    const run = scoreRun([record('a', { parties: 'Acme' })], labels);
 
-    const law = run.fields.find((field) => field.field === 'governing_law')!;
-    expect(law.missed).toBe(1);
-    expect(law.extra).toBe(1);
-    expect(law.f1).toBe(0);
+    expect(run.taxonomy.unknown.map((entry) => entry.category)).toEqual(['Weird Clause']);
+    expect(run.taxonomy.review.map((entry) => entry.category)).toContain('Agreement Date');
+    expect(run.taxonomy.mapped.find((entry) => entry.category === 'Parties')?.spans).toBe(1);
   });
 
-  it('ends the field list with the total under ALL', () => {
-    const labels = labelsFor([{ title: 'a', clauses: { Parties: ['Acme'], Term: ['two years'] } }]);
-    const run = scoreRun([record('a', { parties: 'Acme', term: 'two years' })], labels);
-
-    expect(run.fields.map((field) => field.field)).toEqual(['parties', 'term', 'ALL']);
-    expect(run.fields.at(-1)!.f1).toBe(1);
+  it('gives zero counts, not NaN, when nothing was scored', () => {
+    const run = scoreRun([], labelsFor([]));
+    expect(run.fields).toEqual([]);
+    expect(run.macro.exactF1).toBe(0);
   });
 });
 
 describe('formatRunScore', () => {
-  it('prints a header, one line per field, and the total last', () => {
-    const labels = labelsFor([
-      { title: 'a', clauses: { Parties: ['Acme'] } },
-      { title: 'b', clauses: { Parties: ['Northwind'] } },
-    ]);
-    const run = scoreRun(
-      [record('a', { parties: 'Acme' }), record('b', { parties: 'Acme' })],
-      labels,
-    );
+  it('prints a header with tp, fp and fn, and the total last', () => {
+    const labels = labelsFor([{ title: 'a', clauses: { Parties: ['Acme'] } }]);
+    const run = scoreRun([record('a', { parties: 'Acme' })], labels);
     const lines = formatRunScore(run).split('\n');
 
-    expect(lines[0]).toMatch(/^field/);
-    expect(lines[0]).toMatch(/precision/);
-    expect(lines[0]).toMatch(/recall/);
-    expect(lines[0]).toMatch(/f1/);
+    expect(lines[0]).toMatch(/^field\s+tp\s+fp\s+fn/);
     expect(lines[1]).toMatch(/^parties/);
-    expect(lines[1]).toMatch(/0\.500/);
     expect(lines.at(-1)).toMatch(/^ALL/);
   });
 });

@@ -27,12 +27,22 @@ export interface DocumentRecord {
   warnings: string[];
 }
 
-/** Score for one field, or for the whole document when field is 'ALL'. */
+/**
+ * Score for one field, or for the whole run when field is 'ALL'.
+ *
+ * A gold span is one CUAD answer. A prediction is one text value from a record.
+ * tp = one prediction matched one gold span. fp = prediction with no gold span.
+ * fn = gold span with no prediction. See src/score.ts for the rules.
+ */
 export interface FieldScore {
   field: string;
-  matched: number;
-  missed: number;
-  extra: number;
+  tp: number;
+  fp: number;
+  fn: number;
+  /** Unique non-empty gold spans for this field. */
+  goldSpans: number;
+  /** Unique non-empty predictions for this field. */
+  predictions: number;
   precision: number;
   recall: number;
   f1: number;

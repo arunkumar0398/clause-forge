@@ -1,14 +1,24 @@
+import { createHash } from 'node:crypto';
 import { BadModelOutput, RateLimited, Timeout } from './types';
 import type { ExtractInput, Extractor } from './extractor';
 
-/** The six clause types, in the words the prompt uses. */
-const PROMPT = [
+/**
+ * The six clause types, in the words the prompt uses.
+ *
+ * The prompt asks for one short text per field. CUAD labels answer spans, and a
+ * span is not a field value, so the two units are not interchangeable. The
+ * evaluator treats the answer as one prediction and reports it as such.
+ */
+export const PROMPT = [
   'You read one contract and return its clauses as JSON.',
   'Use exactly these keys: parties, effective_date, term, termination, governing_law, payment_terms.',
   'Each value is the shortest text from the contract that answers that key.',
   'Omit a key when the contract has no such clause. Never make up text.',
   'Return one JSON object and nothing else.',
 ].join('\n');
+
+/** Stable hash of the prompt text, for the run and score reports. */
+export const PROMPT_HASH = createHash('sha256').update(PROMPT).digest('hex').slice(0, 16);
 
 export interface GeminiExtractorOptions {
   /** Read from GEMINI_API_KEY by the eval script, never by a test. */
@@ -65,7 +75,11 @@ export class GeminiExtractor implements Extractor {
       contents: [
         {
           role: 'user',
-          parts: [{ text: `${PROMPT}\n\nContract "${input.documentId}":\n\n${input.text}` }],
+          parts: [
+        {
+          text: `${PROMPT}\n\nContract "${input.promptDocumentId ?? input.documentId}":\n\n${input.text}`,
+        },
+      ],
         },
       ],
       generationConfig: { responseMimeType: 'application/json', temperature: 0 },

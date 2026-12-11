@@ -2,6 +2,7 @@ import { mkdir, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { extractDocument } from './extractor';
 import type { Extractor } from './extractor';
+import { opaqueDocumentId } from './ids';
 import { pdfToPages } from './pdfToPages';
 import type { OcrFunction } from './pdfToPages';
 import type { DocumentRecord } from './types';
@@ -16,6 +17,15 @@ export interface PipelineOptions {
   ocr?: OcrFunction;
   timeoutMs?: number;
   retries?: number;
+  /** Model and settings to record in the run report. */
+  runInfo?: RunInfo;
+}
+
+export interface RunInfo {
+  provider?: string;
+  model?: string;
+  promptHash?: string;
+  parameters?: Record<string, string | number>;
 }
 
 /** One document that did not produce a record. The run continues after it. */
@@ -36,13 +46,19 @@ export interface PipelineResult {
 export const REPORT_FILE = 'run-report.json';
 
 export interface RunReport {
+  schemaVersion: number;
   inputDir: string;
   outputDir: string;
+  /** Document ids the run was asked to process, sorted. */
+  manifest?: string[];
   /** PDFs found in the input folder. */
   documents: number;
   records: number;
   failed: number;
   failures: DocumentFailure[];
+  runInfo?: RunInfo;
+  /** Opaque prompt id -> document id. Local only, never sent to a model. */
+  promptIds?: Record<string, string>;
 }
 
 /** The source file name without its extension, e.g. "clean.pdf" -> "clean". */
@@ -62,6 +78,10 @@ export async function runPipeline(options: PipelineOptions): Promise<PipelineRes
 
   await mkdir(options.outputDir, { recursive: true });
 
+  const manifest = names.map(documentIdFromName);
+  const promptIds: Record<string, string> = {};
+  for (const documentId of manifest) promptIds[opaqueDocumentId(documentId)] = documentId;
+
   const records: DocumentRecord[] = [];
   const failures: DocumentFailure[] = [];
 
@@ -74,7 +94,13 @@ export async function runPipeline(options: PipelineOptions): Promise<PipelineRes
       const text = pages.map((page) => page.text).join('\n\n');
       const record = await extractDocument(
         options.extractor,
-        { documentId, sourcePath, text },
+        {
+          documentId,
+          sourcePath,
+          text,
+          // The model sees a hash, not the file name of the contract.
+          promptDocumentId: opaqueDocumentId(documentId),
+        },
         { timeoutMs: options.timeoutMs, retries: options.retries },
       );
       await writeFile(
@@ -93,12 +119,16 @@ export async function runPipeline(options: PipelineOptions): Promise<PipelineRes
   }
 
   const report: RunReport = {
+    schemaVersion: 1,
     inputDir: options.inputDir,
     outputDir: options.outputDir,
+    manifest,
     documents: names.length,
     records: records.length,
     failed: failures.length,
     failures,
+    runInfo: options.runInfo,
+    promptIds,
   };
   await writeFile(join(options.outputDir, REPORT_FILE), `${JSON.stringify(report, null, 2)}\n`);
 

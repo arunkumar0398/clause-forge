@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { createTesseractOcr, pdfToPages } from '../src/pdfToPages';
 import { extractDocument } from '../src/extractor';
 import { GeminiExtractor } from '../src/geminiExtractor';
+import { opaqueDocumentId } from '../src/ids';
 import type { DocumentRecord } from '../src/types';
 
 const apiKey = process.env.GEMINI_API_KEY;
@@ -43,9 +44,11 @@ for (const name of names) {
   try {
     const pages = await pdfToPages(path, { ocr });
     const text = pages.map((page) => page.text).join('\n\n');
-    const record = await extractDocument(extractor, { documentId, sourcePath: path, text }, {
-      timeoutMs: 120_000,
-    });
+    const record = await extractDocument(
+      extractor,
+      { documentId, sourcePath: path, text, promptDocumentId: opaqueDocumentId(documentId) },
+      { timeoutMs: 120_000 },
+    );
     records.push(record);
     console.log(`${documentId}: ${Object.keys(record.clauses).length} clauses`);
   } catch (error) {

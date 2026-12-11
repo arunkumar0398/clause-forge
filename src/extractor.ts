@@ -7,6 +7,8 @@ export interface ExtractInput {
   sourcePath: string;
   /** All page text of the document, joined. */
   text: string;
+  /** Opaque id to show the model instead of the file name. */
+  promptDocumentId?: string;
 }
 
 /** A model behind a seam we control. Returns the raw answer, as text. */

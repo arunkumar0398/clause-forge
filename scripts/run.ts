@@ -6,7 +6,7 @@
  * A document that fails is reported and skipped. The rest still get records.
  */
 import { createTesseractOcr } from '../src/pdfToPages';
-import { GeminiExtractor } from '../src/geminiExtractor';
+import { GeminiExtractor, PROMPT_HASH } from '../src/geminiExtractor';
 import { runPipeline } from '../src/runPipeline';
 
 const apiKey = process.env.GEMINI_API_KEY;
@@ -29,6 +29,12 @@ const { records, failures } = await runPipeline({
   extractor,
   ocr,
   timeoutMs: 120_000,
+  runInfo: {
+    provider: 'gemini',
+    model,
+    promptHash: PROMPT_HASH,
+    parameters: { temperature: 0, timeoutMs: 120_000, retries: 1 },
+  },
 });
 
 console.log(`${records.length} records written, ${failures.length} failed`);

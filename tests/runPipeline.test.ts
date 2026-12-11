@@ -141,6 +141,25 @@ describe('the run report', () => {
     ]);
   });
 
+  it('records the manifest, the model settings and the opaque prompt ids', async () => {
+    const inputDir = await makeInput(['clean.pdf']);
+    const outputDir = await makeOutput();
+
+    await runPipeline({
+      inputDir,
+      outputDir,
+      extractor: new FakeExtractor({ clean: ['{"term": "two years"}'] }),
+      runInfo: { provider: 'fake', model: 'fake-model', promptHash: 'hash1' },
+    });
+
+    const report = JSON.parse(await readFile(join(outputDir, 'run-report.json'), 'utf8'));
+    expect(report.schemaVersion).toBe(1);
+    expect(report.manifest).toEqual(['clean']);
+    expect(report.runInfo).toEqual({ provider: 'fake', model: 'fake-model', promptHash: 'hash1' });
+    expect(Object.values(report.promptIds)).toEqual(['clean']);
+    expect(Object.keys(report.promptIds)[0]).toMatch(/^doc-[0-9a-f]{12}$/);
+  });
+
   it('says nothing failed on a clean run', async () => {
     const inputDir = await makeInput(['clean.pdf']);
     const outputDir = await makeOutput();

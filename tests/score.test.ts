@@ -1,89 +1,127 @@
 import { describe, expect, it } from 'vitest';
-import { aggregate, score } from '../src/score';
+import { OVERLAP_THRESHOLD, combine, macroF1, normalize, scoreField, uniqueSpans } from '../src/score';
 
-/** Ten gold fields, predicted by the caller. */
-function tenFields(predicted: Record<string, string>) {
-  const gold: Record<string, string> = {};
-  for (let i = 1; i <= 10; i += 1) gold[`field${i}`] = `gold value ${i}`;
-  for (let i = 1; i <= 10; i += 1) predicted[`field${i}`] ??= `gold value ${i}`;
-  return { gold, predicted };
-}
+const field = (gold: string[], predicted: string[]) => scoreField('parties', { gold, predicted });
 
-describe('score', () => {
-  it('gives precision 1 and recall 1 for a perfect match', () => {
-    const scores = score({ governing_law: 'New York' }, { governing_law: 'New York' });
-    const all = aggregate(scores);
-    expect(all.matched).toBe(1);
-    expect(all.missed).toBe(0);
-    expect(all.extra).toBe(0);
-    expect(all.precision).toBe(1);
-    expect(all.recall).toBe(1);
-    expect(all.f1).toBe(1);
+describe('normalize', () => {
+  it('ignores case, punctuation and spacing', () => {
+    expect(normalize('  ACME   Corp. ')).toBe('acme corp');
+    expect(normalize('Pay USD 1,500')).toBe('pay usd 1 500');
   });
 
-  it('gives precision 0.9 when one of ten fields is wrong', () => {
-    const { gold, predicted } = tenFields({ field3: 'wrong value' });
-    const all = aggregate(score(predicted, gold));
-    expect(all.precision).toBeCloseTo(0.9, 10);
-    expect(all.missed).toBe(1);
-    expect(all.extra).toBe(1);
+  it('gives the same text for a full-width and a plain character', () => {
+    expect(normalize('ＡＣＭＥ')).toBe(normalize('ACME'));
   });
 
-  it('gives recall 0.9 when one of ten fields is missed', () => {
-    const { gold, predicted } = tenFields({});
-    delete predicted.field7;
-    const all = aggregate(score(predicted, gold));
-    expect(all.recall).toBeCloseTo(0.9, 10);
-    expect(all.precision).toBe(1);
-    expect(all.matched).toBe(9);
+  it('keeps duplicate spans out and drops empty text', () => {
+    expect(uniqueSpans(['Acme', 'acme', '  ', 'Acme Corp'])).toEqual(['acme', 'acme corp']);
+  });
+});
+
+describe('exact span scoring', () => {
+  it('does not count a short partial prediction as an exact match', () => {
+    const result = field(['the laws of the State of New York'], ['State of New York']);
+    expect(result.exact.tp).toBe(0);
+    expect(result.exact.fp).toBe(1);
+    expect(result.exact.fn).toBe(1);
+    expect(result.exact.f1).toBe(0);
   });
 
-  it('gives the expected F1 for one extra and one missed field', () => {
-    const { gold, predicted } = tenFields({});
-    delete predicted.field2;
-    predicted.bonus_field = 'something extra';
-    const all = aggregate(score(predicted, gold));
-    expect(all.matched).toBe(9);
-    expect(all.missed).toBe(1);
-    expect(all.extra).toBe(1);
-    expect(all.precision).toBeCloseTo(0.9, 10);
-    expect(all.recall).toBeCloseTo(0.9, 10);
-    expect(all.f1).toBeCloseTo(0.9, 10);
+  it('does not match a gold span that sits inside the prediction either', () => {
+    const result = field(['New York'], ['New York and Delaware']);
+    expect(result.exact.tp).toBe(0);
+    expect(result.exact.fp).toBe(1);
+    expect(result.exact.fn).toBe(1);
   });
 
-  it('returns one entry per field, with the document total under ALL', () => {
-    const scores = score({ term: 'two years' }, { term: 'two years' });
-    expect(scores.map((s) => s.field)).toEqual(['term', 'ALL']);
+  it('scores multiple gold answers one by one', () => {
+    const result = field(['Acme Corporation', 'Northwind Traders LLC'], ['Acme Corporation']);
+    expect(result.exact.tp).toBe(1);
+    expect(result.exact.fp).toBe(0);
+    expect(result.exact.fn).toBe(1);
+    expect(result.exact.goldSpans).toBe(2);
+    expect(result.exact.precision).toBe(1);
+    expect(result.exact.recall).toBe(0.5);
   });
 
-  it('matches a span label when the prediction sits inside it', () => {
-    // CUAD labels are character spans; our output is short text.
-    const gold = { governing_law: 'the laws of the State of New York' };
-    const predicted = { governing_law: 'State of New York' };
-    const all = aggregate(score(predicted, gold));
-    expect(all.matched).toBe(1);
-    expect(all.missed).toBe(0);
-  });
-
-  it('ignores case and spacing when matching', () => {
-    const all = aggregate(
-      score({ parties: 'ACME   Corp.' }, { parties: 'Acme Corp' }),
+  it('does not let one prediction satisfy two gold spans', () => {
+    const joined = field(
+      ['Acme Corporation', 'Northwind Traders LLC'],
+      ['Acme Corporation, Northwind Traders LLC'],
     );
-    expect(all.matched).toBe(1);
+    expect(joined.exact.tp).toBe(0);
+    expect(joined.exact.fn).toBe(2);
+    expect(joined.exact.fp).toBe(1);
+    expect(joined.exact.f1).toBe(0);
   });
 
-  it('does not match unrelated text', () => {
-    const all = aggregate(
-      score({ governing_law: 'Delaware' }, { governing_law: 'New York' }),
-    );
-    expect(all.matched).toBe(0);
-    expect(all.missed).toBe(1);
-    expect(all.extra).toBe(1);
+  it('counts an extra prediction as a false positive', () => {
+    const result = field(['New York'], ['New York', 'Delaware']);
+    expect(result.exact.tp).toBe(1);
+    expect(result.exact.fp).toBe(1);
+    expect(result.exact.fn).toBe(0);
   });
 
-  it('treats an empty prediction as missed, never as a match', () => {
-    const all = aggregate(score({ term: '   ' }, { term: 'two years' }));
-    expect(all.matched).toBe(0);
-    expect(all.missed).toBe(1);
+  it('counts a missing prediction as a false negative', () => {
+    const result = field(['New York'], []);
+    expect(result.exact.tp).toBe(0);
+    expect(result.exact.fn).toBe(1);
+    expect(result.exact.recall).toBe(0);
+  });
+
+  it('reports no gold and no prediction as an absent field, not a match', () => {
+    const result = field([], []);
+    expect(result.exact).toMatchObject({ tp: 0, fp: 0, fn: 0, goldSpans: 0, predictions: 0 });
+    expect(result.exact.precision).toBe(0);
+    expect(result.exact.recall).toBe(0);
+  });
+
+  it('counts a prediction with no gold as a false positive', () => {
+    const result = field([], ['Acme']);
+    expect(result.exact.fp).toBe(1);
+    expect(result.exact.precision).toBe(0);
+  });
+
+  it('matches after normalization only', () => {
+    const result = field(['Acme   Corp.'], ['ACME CORP']);
+    expect(result.exact.tp).toBe(1);
+  });
+});
+
+describe('overlap scoring', () => {
+  it('is reported apart from exact matching and uses a stated threshold', () => {
+    const result = field(['the laws of the State of New York'], ['State of New York']);
+    expect(result.exact.tp).toBe(0);
+    expect(result.overlap.tp).toBe(1);
+    expect(OVERLAP_THRESHOLD).toBe(0.8);
+  });
+
+  it('does not overlap a span with unrelated words', () => {
+    const result = field(['New York'], ['Delaware']);
+    expect(result.overlap.tp).toBe(0);
+    expect(result.overlap.fp).toBe(1);
+  });
+
+  it('still matches each gold span only once', () => {
+    const result = field(['Acme Corporation', 'Northwind Traders LLC'], ['Acme Corporation']);
+    expect(result.overlap.tp).toBe(1);
+    expect(result.overlap.fn).toBe(1);
+  });
+});
+
+describe('aggregation', () => {
+  it('adds counts before it takes the ratios', () => {
+    const a = scoreField('parties', { gold: ['Acme'], predicted: ['Acme'] }).exact;
+    const b = scoreField('parties', { gold: ['Northwind'], predicted: ['Acme'] }).exact;
+    const total = combine('parties', [a, b]);
+    expect(total).toMatchObject({ tp: 1, fp: 1, fn: 1 });
+    expect(total.precision).toBe(0.5);
+    expect(total.recall).toBe(0.5);
+  });
+
+  it('gives a macro F1 that is the mean over fields that exist', () => {
+    const a = scoreField('parties', { gold: ['Acme'], predicted: ['Acme'] }).exact;
+    const b = scoreField('term', { gold: [], predicted: [] }).exact;
+    expect(macroF1([a, b])).toBe(1);
   });
 });

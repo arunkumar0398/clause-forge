@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CorruptFile, OcrRequired } from '../src/types';
-import { createTesseractOcr, pdfToPages } from '../src/pdfToPages';
+import { pdfToPages } from '../src/pdfToPages';
 
 const fixture = (name: string) =>
   fileURLToPath(new URL(`../data/fixtures/${name}`, import.meta.url));
@@ -49,13 +49,19 @@ describe('pdfToPages', () => {
     }
   });
 
-  it('reads a scanned page through the OCR path', async () => {
-    const ocr = createTesseractOcr();
-    const pages = await pdfToPages(fixture('scanned.pdf'), { ocr });
+  it('uses an injected OCR function on a page with no text layer', async () => {
+    const calls: number[] = [];
+    const pages = await pdfToPages(fixture('scanned.pdf'), {
+      ocr: async (_image, pageNumber) => {
+        calls.push(pageNumber);
+        return 'MASTER SERVICES AGREEMENT';
+      },
+    });
+    expect(calls).toEqual([1]);
     expect(pages[0]!.needsOcr).toBe(false);
-    expect(pages[0]!.text.length).toBeGreaterThan(200);
-    expect(pages[0]!.text).toMatch(/MASTER SERVICES AGREEMENT/i);
-  }, 120_000);
+    expect(pages[0]!.ocrUsed).toBe(true);
+    expect(pages[0]!.text).toBe('MASTER SERVICES AGREEMENT');
+  });
 
   it('reports OcrRequired when a page needs OCR but no OCR function is given', async () => {
     await expect(pdfToPages(fixture('scanned.pdf'), { requireOcr: true })).rejects.toBeInstanceOf(
