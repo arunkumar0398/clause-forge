@@ -75,6 +75,17 @@ the other documents still get records, and the command exits with an error.
 
 The output folder `out/` is in `.gitignore`.
 
+## Score the records against CUAD
+
+```
+npm run score -- out/records data/labels/CUAD_v1.json
+```
+
+This prints precision, recall and F1 per clause type, then the total under
+`ALL`. A record is matched to its CUAD label by letters and digits only, because
+the PDF file names and the CUAD titles differ in punctuation and spaces. A
+record with no label is listed and not scored.
+
 ## Test fixtures
 
 The five PDFs in `data/fixtures` are in the repo:

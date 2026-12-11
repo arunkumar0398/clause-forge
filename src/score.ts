@@ -22,7 +22,7 @@ function ratio(top: number, bottom: number): number {
   return bottom === 0 ? 0 : top / bottom;
 }
 
-function makeScore(
+export function makeScore(
   field: string,
   matched: number,
   missed: number,
