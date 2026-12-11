@@ -1,6 +1,13 @@
-import { CLAUSE_TYPES } from './types';
 import type { ClauseType, DocumentRecord, FieldScore } from './types';
-import { SCORING_VERSION, combine, macroF1, makeScore, scoreField, uniqueSpans } from './score';
+import {
+  SCORING_VERSION,
+  combine,
+  macroF1,
+  makeScore,
+  normalizedSpans,
+  scoreField,
+  uniqueSpans,
+} from './score';
 import type { FieldResult } from './score';
 import {
   CROSSWALK_VERSION,
@@ -40,12 +47,60 @@ export function goldSpans(label: LabeledDocument): Partial<Record<ClauseType, st
   return out;
 }
 
+/** Gold spans of one field, with repeated text at two offsets kept twice. */
+export function goldSpanCount(label: LabeledDocument, field: ClauseType): number {
+  return normalizedSpans(goldSpans(label)[field] ?? []).length;
+}
+
 export interface DocumentScore {
   documentId: string;
-  /** The CUAD title this record was matched to. */
+  /** The CUAD title this record was matched to. Local only. */
   goldTitle: string;
   exact: FieldScore[];
   overlap: FieldScore[];
+}
+
+/**
+ * The status of one input in this evaluation. Precedence, highest first:
+ *
+ * 1. rejected   the run refused the input before processing; no record was written
+ * 2. failed     the current run reported an error for it
+ * 3. mismatched a record exists but its bytes do not match the run report
+ * 4. stale      a record exists but the current run did not produce it
+ * 5. missing    the run reports success but no record file is present
+ * 6. ambiguous  the record or the label identity is not unique
+ * 7. unmatched  a current-run record has no CUAD label
+ * 8. scored     a current-run record matched exactly one label
+ *
+ * Only 'scored' adds to the exact table. Every other status keeps its input in
+ * the coverage report and its gold spans in the end-to-end denominator.
+ */
+export type EntryStatus =
+  | 'scored'
+  | 'failed'
+  | 'rejected'
+  | 'mismatched'
+  | 'stale'
+  | 'missing'
+  | 'ambiguous'
+  | 'unmatched';
+
+export interface InputEntry {
+  documentId: string;
+  status: EntryStatus;
+  reason?: string;
+}
+
+export interface StatusCounts {
+  manifest: number;
+  scored: number;
+  failed: number;
+  rejected: number;
+  mismatched: number;
+  stale: number;
+  missing: number;
+  ambiguous: number;
+  unmatched: number;
 }
 
 export interface LabelCoverage {
@@ -68,27 +123,40 @@ export interface UnscorableDocument {
 }
 
 export interface Coverage {
+  /** True only when a validated run report supplied the manifest. */
+  authoritative: boolean;
+  /** True when the end-to-end number covers the whole authoritative manifest. */
+  endToEndAuthoritative: boolean;
   /** True when a run report gave the expected document list. */
   manifestKnown: boolean;
   /** Documents the run was asked to process. */
   inputDocuments: number;
-  /** Records that belong to this run. */
+  /** Inputs with a current-run record (scored, unmatched or ambiguous). */
   processed: number;
   /** Failures recorded by the run report. */
   failed: number;
+  /** Inputs the run rejected before processing. */
+  rejected: number;
   /** In the manifest, not failed, and no record file. */
   missingOutputs: string[];
-  /** Records in the folder that the manifest does not list. */
+  /** Record files the current run did not produce. */
   staleRecords: string[];
-  /** Manifest documents that have a CUAD label. */
+  /** One entry per manifest document, with its final status. */
+  entries: InputEntry[];
+  statusCounts: StatusCounts;
+  /** Unique manifest documents that have a CUAD label. */
   documentsWithGold: number;
-  /** Manifest documents whose label has at least one mapped field. */
+  /** Unique manifest documents whose label has at least one mapped field. */
   documentsWithMappedGold: number;
   /** Records matched to exactly one label. */
   matchedIdentities: number;
+  /** Current-run records with no CUAD label. */
   unmatchedIdentities: string[];
-  scoredDocuments: number;
+  /** Label documents that no manifest input matches. */
+  unmatchedGold: string[];
+  /** Unique manifest documents that could not be scored for identity reasons. */
   unscorable: UnscorableDocument[];
+  scoredDocuments: number;
   duplicateRecordKeys: Array<{ key: string; documentIds: string[] }>;
   duplicateGoldKeys: Array<{ key: string; titles: string[] }>;
   labelCoverage: LabelCoverage[];
@@ -98,14 +166,15 @@ export interface RunScore {
   scoringVersion: string;
   taxonomyVersion: string;
   documents: DocumentScore[];
-  /** Exact span scores per field, then ALL. */
+  /** Exact text scores per field, then ALL. Exploratory: see src/score.ts. */
   fields: FieldScore[];
   /**
-   * Exact scoring over the whole manifest: gold spans of documents that have no
-   * score (failed, missing, collision, no label) count as false negatives. A
-   * failure therefore lowers this score instead of vanishing from it.
+   * Exact text scoring over the whole manifest: gold spans of documents that
+   * have no score (failed, rejected, missing, stale, ambiguous, unmatched) count
+   * as false negatives. A failure therefore lowers this score instead of
+   * vanishing from it. In legacy mode this is not authoritative.
    */
-  endToEnd: { fields: FieldScore[]; macroF1: number };
+  endToEnd: { fields: FieldScore[]; macroF1: number; authoritative: boolean };
   /** Overlap scores per field, then ALL. Reported apart from exact scores. */
   overlapFields: FieldScore[];
   macro: { exactF1: number; overlapF1: number };
@@ -119,6 +188,16 @@ export interface ScoreOptions {
   manifest?: string[];
   /** Failures from the run report. */
   failures?: Array<{ documentId: string; error: string; message?: string }>;
+  /** Status per manifest id from a validated run report. */
+  statuses?: Array<{ documentId: string; status: 'successful' | 'failed' | 'rejected'; reason?: string }>;
+  /** Ids whose record file matches the run report (authoritative mode). */
+  verifiedRecords?: string[];
+  /** Ids with a record file on disk, from any run. */
+  recordFiles?: string[];
+  /** Ids whose record file exists but does not match the run report. */
+  mismatchedRecords?: string[];
+  /** True only for a validated run report with a matching manifest. */
+  authoritative?: boolean;
 }
 
 function groupBy<T>(items: T[], keyOf: (item: T) => string): Map<string, T[]> {
@@ -132,8 +211,9 @@ function groupBy<T>(items: T[], keyOf: (item: T) => string): Map<string, T[]> {
 
 /**
  * Compare records with CUAD labels and account for the whole input list, not
- * just the files that worked. A record is scored only when exactly one label
- * and exactly one record share its key. Everything else is reported.
+ * just the files that worked. A record is scored only when it belongs to the
+ * current run and exactly one label shares its key. Everything else is reported
+ * with an explicit status.
  */
 export function scoreRun(
   records: DocumentRecord[],
@@ -141,55 +221,85 @@ export function scoreRun(
   options: ScoreOptions = {},
 ): RunScore {
   const goldByKey = groupBy(labels.documents, (label) => documentKey(label.documentId));
-  const recordsByKey = groupBy(records, (record) => documentKey(record.documentId));
 
-  const duplicateGoldKeys = [...goldByKey.entries()]
-    .filter(([, docs]) => docs.length > 1)
-    .map(([key, docs]) => ({ key, titles: docs.map((doc) => doc.documentId) }));
+  const authoritative = options.authoritative === true && options.manifest !== undefined;
+  const manifest =
+    options.manifest ?? [...new Set(records.map((record) => record.documentId))].sort();
+
+  const recordFiles = new Set(options.recordFiles ?? records.map((record) => record.documentId));
+  const verified = authoritative
+    ? new Set(options.verifiedRecords ?? [])
+    : new Set(records.map((record) => record.documentId));
+  const mismatched = new Set(options.mismatchedRecords ?? []);
+
+  // A record from another run must never stand in for this run's output.
+  const usable = authoritative ? records.filter((record) => verified.has(record.documentId)) : records;
+  const usableById = new Map(usable.map((record) => [record.documentId, record]));
+  const recordsByKey = groupBy(usable, (record) => documentKey(record.documentId));
+
   const duplicateRecordKeys = [...recordsByKey.entries()]
     .filter(([, docs]) => docs.length > 1)
-    .map(([key, docs]) => ({ key, documentIds: docs.map((doc) => doc.documentId) }));
+    .map(([key, docs]) => ({ key, documentIds: docs.map((doc) => doc.documentId).sort() }));
+  const duplicateGoldKeys = [...goldByKey.entries()]
+    .filter(([, docs]) => docs.length > 1)
+    .map(([key, docs]) => ({ key, titles: docs.map((doc) => doc.documentId).sort() }));
 
-  const manifestKnown = options.manifest !== undefined;
-  const manifest = options.manifest ?? records.map((record) => record.documentId);
-  const inManifest = new Set(manifest);
-  const failures = options.failures ?? [];
-  const failedIds = new Set(failures.map((failure) => failure.documentId));
+  const failureById = new Map(
+    (options.failures ?? []).map((failure) => [failure.documentId, failure] as const),
+  );
+  const statusById = new Map(
+    (options.statuses ?? []).map((entry) => [entry.documentId, entry] as const),
+  );
 
-  const staleRecords = records
-    .filter((record) => manifestKnown && !inManifest.has(record.documentId))
-    .map((record) => record.documentId)
-    .sort();
-
-  const failureIdsNoRecord = [...failedIds]
-    .filter((id) => inManifest.has(id) && !records.some((record) => record.documentId === id))
-    .sort();
-
-  const missingOutputs = manifest
-    .filter((id) => !records.some((record) => record.documentId === id) && !failedIds.has(id))
-    .sort();
-
+  const entries: InputEntry[] = [];
   const documents: DocumentScore[] = [];
-  const unmatchedIdentities: string[] = [];
-  const unscorable: UnscorableDocument[] = [];
 
-  for (const record of [...records].sort((a, b) => a.documentId.localeCompare(b.documentId))) {
-    if (manifestKnown && !inManifest.has(record.documentId)) continue;
+  for (const documentId of manifest) {
+    const declared = statusById.get(documentId);
 
-    const key = documentKey(record.documentId);
-    const sameKey = recordsByKey.get(key) ?? [];
-    if (sameKey.length > 1) {
-      unscorable.push({ documentId: record.documentId, reason: 'duplicate-record-key' });
+    if (declared?.status === 'rejected') {
+      entries.push({ documentId, status: 'rejected', reason: declared.reason });
+      continue;
+    }
+    if (declared?.status === 'failed' || failureById.has(documentId)) {
+      entries.push({ documentId, status: 'failed' });
+      continue;
+    }
+
+    if (authoritative) {
+      if (mismatched.has(documentId)) {
+        entries.push({ documentId, status: 'mismatched', reason: 'record-bytes-differ' });
+        continue;
+      }
+      if (!verified.has(documentId)) {
+        entries.push(
+          recordFiles.has(documentId)
+            ? { documentId, status: 'stale', reason: 'record-not-from-this-run' }
+            : { documentId, status: 'missing', reason: 'no-record-file' },
+        );
+        continue;
+      }
+    }
+
+    const record = usableById.get(documentId);
+    if (!record) {
+      entries.push({ documentId, status: 'missing', reason: 'no-record-file' });
+      continue;
+    }
+
+    const key = documentKey(documentId);
+    if ((recordsByKey.get(key) ?? []).length > 1) {
+      entries.push({ documentId, status: 'ambiguous', reason: 'duplicate-record-key' });
       continue;
     }
 
     const candidates = goldByKey.get(key) ?? [];
     if (candidates.length === 0) {
-      unmatchedIdentities.push(record.documentId);
+      entries.push({ documentId, status: 'unmatched', reason: 'no-cuad-label' });
       continue;
     }
     if (candidates.length > 1) {
-      unscorable.push({ documentId: record.documentId, reason: 'ambiguous-gold-key' });
+      entries.push({ documentId, status: 'ambiguous', reason: 'ambiguous-gold-key' });
       continue;
     }
 
@@ -211,8 +321,11 @@ export function scoreRun(
       overlap.push(result.overlap);
     }
 
-    documents.push({ documentId: record.documentId, goldTitle: label.documentId, exact, overlap });
+    entries.push({ documentId, status: 'scored' });
+    documents.push({ documentId, goldTitle: label.documentId, exact, overlap });
   }
+
+  const scoredKeys = new Set(documents.map((doc) => documentKey(doc.documentId)));
 
   const fields: FieldScore[] = [];
   for (const field of mappedFields()) {
@@ -222,30 +335,37 @@ export function scoreRun(
   }
   if (documents.length > 0) fields.push(combine('ALL', fields.filter((f) => f.field !== 'ALL')));
 
-  const manifestCandidates = manifest.map((id) => goldByKey.get(documentKey(id)));
-  const manifestGold = manifestCandidates
-    .filter((candidates): candidates is LabeledDocument[] => candidates?.length === 1)
-    .map((candidates) => candidates[0]!);
+  /**
+   * Gold documents, once per uniquely identified manifest document. A label that
+   * two manifest entries map to is counted once and the ambiguity is reported,
+   * so the same gold spans never enter the denominator twice.
+   */
+  const goldDocs = new Map<string, LabeledDocument>();
+  for (const documentId of manifest) {
+    const candidates = goldByKey.get(documentKey(documentId)) ?? [];
+    if (candidates.length === 1) goldDocs.set(documentKey(documentId), candidates[0]!);
+  }
 
-  // End-to-end: every gold span in the manifest counts. Documents without a
-  // score add their gold spans as false negatives, so a failure can only lower
-  // the number, never hide from it.
-  const scoredKeys = new Set(documents.map((doc) => documentKey(doc.documentId)));
+  // Labels that no input matches stay visible; they are not part of the run's
+  // denominator, because the run was never asked to process them.
+  const unmatchedGold = labels.documents
+    .filter((label) => !goldDocs.has(documentKey(label.documentId)))
+    .map((label) => label.documentId)
+    .sort();
+
   const endToEndFields: FieldScore[] = [];
   for (const field of mappedFields()) {
     const parts = documents.flatMap((doc) => doc.exact.filter((entry) => entry.field === field));
-    for (const label of manifestGold) {
-      if (scoredKeys.has(documentKey(label.documentId))) continue;
-      const missed = uniqueSpans(goldSpans(label)[field] ?? []).length;
+    for (const [key, label] of goldDocs) {
+      if (scoredKeys.has(key)) continue;
+      const missed = goldSpanCount(label, field);
       if (missed > 0) parts.push(makeScore(field, 0, 0, missed, missed, 0));
     }
     if (parts.length === 0) continue;
     endToEndFields.push(combine(field, parts));
   }
   if (endToEndFields.length > 0) {
-    endToEndFields.push(
-      combine('ALL', endToEndFields.filter((field) => field.field !== 'ALL')),
-    );
+    endToEndFields.push(combine('ALL', endToEndFields.filter((field) => field.field !== 'ALL')));
   }
 
   const overlapFields: FieldScore[] = [];
@@ -258,48 +378,75 @@ export function scoreRun(
     overlapFields.push(combine('ALL', overlapFields.filter((f) => f.field !== 'ALL')));
   }
 
-  const documentsWithMappedGold = manifestGold.filter((label) => {
-    const spans = goldSpans(label);
-    return Object.values(spans).some((spans) => uniqueSpans(spans).length > 0);
-  }).length;
+  const documentsWithMappedGold = [...goldDocs.values()].filter((label) =>
+    mappedFields().some((field) => goldSpanCount(label, field) > 0),
+  ).length;
 
-  const scoredKeysForCoverage = new Set(documents.map((doc) => documentKey(doc.documentId)));
   const labelCoverage: LabelCoverage[] = mappedFields()
     .map((field) => {
-      const hasField = (label: LabeledDocument) =>
-        uniqueSpans(goldSpans(label)[field] ?? []).length > 0;
-      const withLabel = manifestGold.filter(
-        (label) => scoredKeysForCoverage.has(documentKey(label.documentId)) && hasField(label),
+      const scoredWithField = [...goldDocs.values()].filter(
+        (label) => scoredKeys.has(documentKey(label.documentId)) && goldSpanCount(label, field) > 0,
       ).length;
-      const inManifest = manifestGold.filter(hasField).length;
+      const inManifest = [...goldDocs.values()].filter(
+        (label) => goldSpanCount(label, field) > 0,
+      ).length;
       return {
         field,
-        documentsWithLabel: withLabel,
+        documentsWithLabel: scoredWithField,
         documentsScored: documents.length,
-        coverage: documents.length === 0 ? 0 : withLabel / documents.length,
+        coverage: documents.length === 0 ? 0 : scoredWithField / documents.length,
         documentsWithLabelInManifest: inManifest,
         manifestCoverage: manifest.length === 0 ? 0 : inManifest / manifest.length,
       };
     })
     .filter((entry) => entry.documentsWithLabelInManifest > 0);
 
+  const statusCounts: StatusCounts = {
+    manifest: manifest.length,
+    scored: entries.filter((entry) => entry.status === 'scored').length,
+    failed: entries.filter((entry) => entry.status === 'failed').length,
+    rejected: entries.filter((entry) => entry.status === 'rejected').length,
+    mismatched: entries.filter((entry) => entry.status === 'mismatched').length,
+    stale: entries.filter((entry) => entry.status === 'stale').length,
+    missing: entries.filter((entry) => entry.status === 'missing').length,
+    ambiguous: entries.filter((entry) => entry.status === 'ambiguous').length,
+    unmatched: entries.filter((entry) => entry.status === 'unmatched').length,
+  };
+
+  // Files on disk that this run did not produce are stale even when no manifest
+  // entry names them, for example a record left over from an earlier count.
+  const staleRecords = [...recordFiles]
+    .filter((documentId) => !verified.has(documentId))
+    .sort();
+
   const coverage: Coverage = {
-    manifestKnown,
+    authoritative,
+    endToEndAuthoritative: authoritative,
+    manifestKnown: options.manifest !== undefined,
     inputDocuments: manifest.length,
-    processed: records.filter((record) => !manifestKnown || inManifest.has(record.documentId)).length,
-    // A failure is a document without a record, whatever the manifest says.
-    failed: failures.filter(
-      (failure) => !records.some((record) => record.documentId === failure.documentId),
-    ).length,
-    missingOutputs,
+    processed: statusCounts.scored + statusCounts.unmatched + statusCounts.ambiguous,
+    failed: statusCounts.failed,
+    rejected: statusCounts.rejected,
+    missingOutputs: entries
+      .filter((entry) => entry.status === 'missing')
+      .map((entry) => entry.documentId)
+      .sort(),
     staleRecords,
-    documentsWithGold: manifestCandidates.filter((candidates) => (candidates?.length ?? 0) > 0)
-      .length,
+    entries,
+    statusCounts,
+    documentsWithGold: goldDocs.size,
     documentsWithMappedGold,
-    matchedIdentities: documents.length,
-    unmatchedIdentities: unmatchedIdentities.sort(),
+    matchedIdentities: statusCounts.scored,
+    unmatchedIdentities: entries
+      .filter((entry) => entry.status === 'unmatched')
+      .map((entry) => entry.documentId)
+      .sort(),
+    unmatchedGold,
+    unscorable: entries
+      .filter((entry) => entry.status === 'ambiguous')
+      .map((entry) => ({ documentId: entry.documentId, reason: entry.reason ?? 'ambiguous' }))
+      .sort((a, b) => a.documentId.localeCompare(b.documentId)),
     scoredDocuments: documents.length,
-    unscorable,
     duplicateRecordKeys,
     duplicateGoldKeys,
     labelCoverage,
@@ -313,6 +460,7 @@ export function scoreRun(
     endToEnd: {
       fields: endToEndFields,
       macroF1: macroF1(endToEndFields.filter((field) => field.field !== 'ALL')),
+      authoritative,
     },
     overlapFields,
     macro: {
@@ -353,33 +501,61 @@ export function formatRunScore(run: RunScore): string {
   return [header, ...run.fields.map(row)].join('\n');
 }
 
+/** The definitions behind the coverage numbers. */
+export function formatStatusDefinitions(): string {
+  return [
+    'input status, highest precedence first:',
+    '  rejected    refused before processing (duplicate id, output collision, missing input)',
+    '  failed      the current run reported an error; no record from this run',
+    '  mismatched  a record exists but its bytes do not match the run report',
+    '  stale       a record exists but the current run did not produce it',
+    '  missing     the run reports success but no record file is present',
+    '  ambiguous   the record or label identity is not unique, so it is not scored',
+    '  unmatched   a current-run record has no CUAD label',
+    '  scored      a current-run record matched exactly one label',
+    'only scored inputs enter the table; every other status keeps its gold spans',
+    'in the end-to-end denominator.',
+  ].join('\n');
+}
+
 /** The coverage lines a person needs before trusting the table above. */
 export function formatCoverage(run: RunScore): string {
   const c = run.coverage;
+  const s = c.statusCounts;
   const lines = [
+    `mode:                   ${c.authoritative ? 'authoritative run report' : 'legacy (records only, not authoritative)'}`,
     `input documents:        ${c.inputDocuments}${c.manifestKnown ? '' : ' (manifest unknown: records only)'}`,
     `processed:              ${c.processed}`,
     `failed:                 ${c.failed}`,
-    `missing outputs:        ${c.missingOutputs.length}`,
+    `rejected:               ${c.rejected}`,
+    `mismatched records:     ${s.mismatched}`,
     `stale records:          ${c.staleRecords.length}`,
+    `missing outputs:        ${c.missingOutputs.length}`,
     `with gold label:        ${c.documentsWithGold}`,
     `with mapped gold label: ${c.documentsWithMappedGold}`,
     `matched identities:     ${c.matchedIdentities}`,
-    `unmatched identities:   ${c.unmatchedIdentities.length}`,
+    `unmatched inputs:       ${c.unmatchedIdentities.length}`,
+    `unmatched gold labels:  ${c.unmatchedGold.length}`,
     `scored documents:       ${c.scoredDocuments}`,
     `unscorable documents:   ${c.unscorable.length}`,
     `duplicate record keys:  ${c.duplicateRecordKeys.length}`,
     `duplicate gold keys:    ${c.duplicateGoldKeys.length}`,
   ];
+  for (const title of c.unmatchedGold) lines.push(`  gold label with no input: ${title}`);
   for (const entry of c.labelCoverage) {
     lines.push(
       `label coverage ${entry.field}: ${entry.documentsWithLabel}/${entry.documentsScored} scored, ${entry.documentsWithLabelInManifest}/${c.inputDocuments} in manifest`,
     );
   }
-  for (const id of c.missingOutputs) lines.push(`  missing: ${id}`);
-  for (const id of c.staleRecords) lines.push(`  stale: ${id}`);
-  for (const id of c.unmatchedIdentities) lines.push(`  no label: ${id}`);
-  for (const item of c.unscorable) lines.push(`  unscorable: ${item.documentId} (${item.reason})`);
+  for (const entry of c.entries) {
+    if (entry.status === 'scored') continue;
+    lines.push(`  ${entry.status}: ${entry.documentId}${entry.reason ? ` (${entry.reason})` : ''}`);
+  }
+  for (const id of c.staleRecords) {
+    if (!c.entries.some((entry) => entry.documentId === id && entry.status === 'stale')) {
+      lines.push(`  stale: ${id}`);
+    }
+  }
   for (const item of c.duplicateRecordKeys) {
     lines.push(`  duplicate record key: ${item.key} -> ${item.documentIds.join(', ')}`);
   }
@@ -405,4 +581,3 @@ export function formatUnsupportedCategories(run: RunScore): string {
     wording('unknown in crosswalk', run.taxonomy.unknown),
   ].join('\n');
 }
-

@@ -11,7 +11,7 @@
     "test:watch": "vitest",
     "test:ocr": "RUN_OCR_INTEGRATION=1 vitest run tests/ocr.integration.test.ts",
     "typecheck": "tsc --noEmit",
-    "fetch:data": "node scripts/fetch-cuad.mjs",
+    "fetch:data": "tsx scripts/fetch-cuad.ts",
     "fixtures": "node scripts/make-fixtures.mjs",
     "eval": "tsx scripts/eval-gemini.ts",
     "pipeline": "tsx scripts/run.ts",

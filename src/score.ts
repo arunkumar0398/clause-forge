@@ -1,12 +1,19 @@
 import type { FieldScore } from './types';
 
 /**
- * Scoring rules, version 1.
+ * Scoring rules, version 2. EXPLORATORY METRIC.
  *
- * Unit of measure: one CUAD answer span, and one text value from a record. A
- * record gives at most one value per product field, so a field on one document
- * has many gold spans but few predictions. A whole-clause answer is NOT the same
- * unit as a CUAD answer span, and the report never calls one the other.
+ * This metric compares a whole field value from a product record with the short
+ * CUAD answer quotes for the same field. CUAD annotates quotes at offsets in the
+ * contract text; a record holds one short value per field and no offsets. The
+ * two units are different, so the numbers here are a rough text comparison, not
+ * a validated span metric and not extraction accuracy. Every consumer (code,
+ * CLI, report, README) must keep the 'exploratory' label.
+ *
+ * Unit of measure: one CUAD answer span (each one kept separate, even when the
+ * same text appears at two offsets), and one text value from a record. A record
+ * gives at most one value per product field, so a document has many gold spans
+ * but few predictions.
  *
  * Exact matching: normalize both sides (NFKC, lower case, only letters and
  * digits kept, whitespace collapsed), then require equality. A prediction that
@@ -18,9 +25,24 @@ import type { FieldScore } from './types';
  * Dice over the same normalized text, threshold 0.8, greedy one-to-one. It says
  * "these two spans talk about the same words", not "the answer is right".
  */
-export const SCORING_VERSION = 'exact-span-v1';
+export const SCORING_VERSION = 'exact-text-span-v2';
 export const NORMALIZATION_VERSION = 'nfkc-lower-alnum-v1';
 export const OVERLAP_THRESHOLD = 0.8;
+
+/** The metric is not a validated CUAD span metric. Keep this label everywhere. */
+export const METRIC_STATUS = 'exploratory';
+
+export const METRIC_REASON =
+  'Product records hold one text value per field and no character offsets. ' +
+  'CUAD gold spans are quotes at offsets in the contract text. The two units ' +
+  'are not the same, so these counts are a text comparison, not CUAD span accuracy.';
+
+export const METRIC_LIMITATIONS = [
+  'A correct but longer or shorter answer quote counts as a miss unless it is equal after normalization.',
+  'A field with many gold quotes can match at most one prediction, so recall is bounded by one per document.',
+  'No prediction offset is compared with a CUAD offset, and no page or quote evidence is checked.',
+  'The numbers must not be presented as extraction accuracy or as a benchmark result.',
+];
 
 /** Deterministic text form. Same rules in every run, on every machine. */
 export function normalize(text: string): string {
@@ -47,6 +69,14 @@ export function dice(a: Set<string>, b: Set<string>): number {
 
 function ratio(top: number, bottom: number): number {
   return bottom === 0 ? 0 : top / bottom;
+}
+
+/**
+ * Normalized spans with duplicates kept, so two identical quotes at different
+ * offsets stay two gold spans. Empty text is dropped.
+ */
+export function normalizedSpans(values: string[]): string[] {
+  return values.map((value) => normalize(value)).filter((text) => text.length > 0);
 }
 
 /** Normalized spans, duplicates removed, empty text dropped. */
@@ -97,7 +127,8 @@ export interface FieldResult {
  * Prediction but no gold: the prediction is a false positive.
  */
 export function scoreField(field: string, input: FieldInput): FieldResult {
-  const gold = uniqueSpans(input.gold);
+  // Gold spans are never deduplicated: the same quote at two offsets is two spans.
+  const gold = normalizedSpans(input.gold);
   const predicted = uniqueSpans(input.predicted);
 
   const used = new Set<number>();

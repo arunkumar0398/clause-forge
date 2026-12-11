@@ -115,13 +115,98 @@ describe('scoreRun', () => {
     const run = scoreRun(
       [record('a', { parties: 'Acme' }), record('old', { parties: 'Wrong' })],
       labels,
-      { manifest: ['a'] },
+      {
+        manifest: ['a'],
+        statuses: [{ documentId: 'a', status: 'successful' }],
+        verifiedRecords: ['a'],
+        recordFiles: ['a', 'old'],
+        authoritative: true,
+      },
     );
 
     expect(run.coverage.staleRecords).toEqual(['old']);
     expect(run.coverage.processed).toBe(1);
     expect(run.fields[0]!.tp).toBe(1);
     expect(run.documents.map((doc) => doc.documentId)).toEqual(['a']);
+  });
+
+  it('never scores an older record when the current run failed that input', () => {
+    const labels = labelsFor([{ title: 'a', clauses: { Parties: ['Acme'] } }]);
+    const run = scoreRun([record('a', { parties: 'Acme' })], labels, {
+      manifest: ['a'],
+      statuses: [{ documentId: 'a', status: 'failed' }],
+      verifiedRecords: [],
+      recordFiles: ['a'],
+      authoritative: true,
+    });
+
+    expect(run.fields).toEqual([]);
+    expect(run.coverage.statusCounts).toMatchObject({ scored: 0, failed: 1 });
+    expect(run.coverage.staleRecords).toEqual(['a']);
+    expect(run.endToEnd.fields[0]).toMatchObject({ tp: 0, fp: 0, fn: 1 });
+  });
+
+  it('keeps a rejected input visible and counts its gold spans once', () => {
+    const labels = labelsFor([{ title: 'a', clauses: { Parties: ['Acme'] } }]);
+    const run = scoreRun([], labels, {
+      manifest: ['a'],
+      statuses: [{ documentId: 'a', status: 'rejected', reason: 'duplicate-id' }],
+      authoritative: true,
+      recordFiles: [],
+    });
+
+    expect(run.coverage.statusCounts.rejected).toBe(1);
+    expect(run.coverage.failed).toBe(0);
+    expect(run.endToEnd.fields[0]).toMatchObject({ fn: 1 });
+  });
+
+  it('marks a claimed output as mismatched when its bytes differ', () => {
+    const labels = labelsFor([{ title: 'a', clauses: { Parties: ['Acme'] } }]);
+    const run = scoreRun([record('a', { parties: 'Acme' })], labels, {
+      manifest: ['a'],
+      statuses: [{ documentId: 'a', status: 'successful' }],
+      verifiedRecords: [],
+      recordFiles: ['a'],
+      mismatchedRecords: ['a'],
+      authoritative: true,
+    });
+
+    expect(run.coverage.statusCounts.mismatched).toBe(1);
+    expect(run.fields).toEqual([]);
+  });
+
+  it('lists gold labels that no input matches, without scoring them', () => {
+    const labels = labelsFor([
+      { title: 'a', clauses: { Parties: ['Acme'] } },
+      { title: 'b', clauses: { Parties: ['Northwind'] } },
+    ]);
+    const run = scoreRun([record('a', { parties: 'Acme' })], labels, {
+      manifest: ['a'],
+      statuses: [{ documentId: 'a', status: 'successful' }],
+      verifiedRecords: ['a'],
+      recordFiles: ['a'],
+      authoritative: true,
+    });
+
+    expect(run.coverage.unmatchedGold).toEqual(['b']);
+    expect(run.coverage.documentsWithGold).toBe(1);
+    expect(run.fields[0]).toMatchObject({ tp: 1, fn: 0 });
+  });
+
+  it('does not count the same gold document twice when two entries share its key', () => {
+    const labels = labelsFor([{ title: 'a', clauses: { Parties: ['Acme'] } }]);
+    const run = scoreRun([], labels, {
+      manifest: ['a', 'a.pdf'],
+      statuses: [
+        { documentId: 'a', status: 'failed' },
+        { documentId: 'a.pdf', status: 'failed' },
+      ],
+      authoritative: true,
+      recordFiles: [],
+    });
+
+    expect(run.coverage.statusCounts.failed).toBe(2);
+    expect(run.endToEnd.fields[0]).toMatchObject({ fp: 0, fn: 1, goldSpans: 1 });
   });
 
   it('marks records with the same key unscorable instead of overwriting one', () => {
@@ -224,6 +309,7 @@ describe('scoreRun', () => {
     const run = scoreRun([], labelsFor([]));
     expect(run.fields).toEqual([]);
     expect(run.macro.exactF1).toBe(0);
+    expect(run.coverage.authoritative).toBe(false);
   });
 });
 

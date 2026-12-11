@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    branches: [main, eval-foundation]
+  pull_request:
     branches: [main]
 
 jobs:
@@ -19,4 +21,5 @@ jobs:
 
       - run: npm run typecheck
 
+      # Offline only: no API key, no network in the tests, no OCR model download.
       - run: npm test

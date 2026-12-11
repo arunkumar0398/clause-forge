@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { parseLabels } from '../src/loadLabels';
 import {
@@ -8,6 +10,19 @@ import {
   taxonomySummary,
   unsupportedFields,
 } from '../src/taxonomy';
+
+const officialFixture = fileURLToPath(
+  new URL('./fixtures/cuad-categories-v1.json', import.meta.url),
+);
+
+async function officialCategoryNames(): Promise<string[]> {
+  const raw = JSON.parse(await readFile(officialFixture, 'utf8')) as {
+    revision?: string;
+    categories?: unknown;
+  };
+  expect(raw.revision).toContain('CUAD_v1');
+  return (raw.categories as string[]).slice();
+}
 
 function labelsWith(clauses: Record<string, string[]>) {
   return parseLabels({
@@ -35,6 +50,27 @@ describe('the crosswalk', () => {
     expect(CROSSWALK).toHaveLength(41);
     expect(new Set(CROSSWALK.map((entry) => entry.category)).size).toBe(41);
     expect(CROSSWALK_VERSION).toBe('cuad-crosswalk-v1');
+  });
+
+  it('matches the pinned official category names exactly', async () => {
+    const official = await officialCategoryNames();
+    expect(official).toHaveLength(41);
+    expect(new Set(official).size).toBe(41);
+    expect([...CROSSWALK.map((entry) => entry.category)].sort()).toEqual([...official].sort());
+  });
+
+  it('detects a missing, misspelled or unexpected official name', async () => {
+    const official = await officialCategoryNames();
+    const crosswalk = new Set(CROSSWALK.map((entry) => entry.category));
+
+    const missing = official.filter((name) => !crosswalk.has(name));
+    const extra = [...crosswalk].filter((name) => !official.includes(name));
+    expect(missing).toEqual([]);
+    expect(extra).toEqual([]);
+
+    // A misspelling must not pass as a known name.
+    expect(crosswalk.has('Governing Laws')).toBe(false);
+    expect(official.includes('Governing Laws')).toBe(false);
   });
 
   it('maps only the three categories with the same meaning', () => {

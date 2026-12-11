@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { OVERLAP_THRESHOLD, combine, macroF1, normalize, scoreField, uniqueSpans } from '../src/score';
+import {
+  METRIC_STATUS,
+  OVERLAP_THRESHOLD,
+  combine,
+  macroF1,
+  normalize,
+  normalizedSpans,
+  scoreField,
+  uniqueSpans,
+} from '../src/score';
 
 const field = (gold: string[], predicted: string[]) => scoreField('parties', { gold, predicted });
 
@@ -85,6 +94,16 @@ describe('exact span scoring', () => {
   it('matches after normalization only', () => {
     const result = field(['Acme   Corp.'], ['ACME CORP']);
     expect(result.exact.tp).toBe(1);
+  });
+
+  it('keeps identical gold text at two offsets as two separate spans', () => {
+    expect(normalizedSpans(['Acme', 'Acme'])).toEqual(['acme', 'acme']);
+    const result = field(['Acme Corporation', 'Acme Corporation'], ['Acme Corporation']);
+    expect(result.exact).toMatchObject({ tp: 1, fp: 0, fn: 1, goldSpans: 2 });
+  });
+
+  it('is labelled exploratory, because a field value is not a CUAD offset span', () => {
+    expect(METRIC_STATUS).toBe('exploratory');
   });
 });
 
